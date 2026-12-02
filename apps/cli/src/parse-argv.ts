@@ -65,6 +65,9 @@ export const VALUE_FLAGS = new Set([
   '--description',
   '--tag',
   '--as',
+  // fleet sync
+  '--from',
+  '--token',
   // `--reboot` is deliberately absent, for the same reason `--compress` is:
   // its value is optional, so `--reboot --on web-01` must not read `--on` as
   // the reboot policy. `--reboot=always` uses the attached form.

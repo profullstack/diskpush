@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseSshConfig } from './ssh-config.js'
+import { isGitForgeHost, isLoopbackHost, parseSshConfig, sshConfigConnections, sshConfigServers } from './ssh-config.js'
 
 const CONFIG = `
 # personal
@@ -89,5 +92,93 @@ describe('quoted values', () => {
   it('leaves an unquoted value untouched', () => {
     const [host] = parseSshConfig('Host a\n  IdentityFile ~/.ssh/id_rsa\n')
     expect(host?.identityFile).toBe('~/.ssh/id_rsa')
+  })
+})
+
+const REAL_WORLD = `
+Host localhost 127.0.0.1
+    User root
+Host dev2 dev dev2.example.com 203.0.113.7 apps.buffalo
+    HostName dev2.example.com
+    User anthony
+Host github.com-acme__site
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/deploy-keys/acme__site
+Host aur.archlinux.org
+	User aur
+Host gitlab-work
+	HostName gitlab.com
+	User git
+Host dev2 dev
+	HostName dev2.example.com
+	User anthony
+	Port 22
+Host seed3
+	HostName seed3.example.net
+	User anthony
+Host desk
+    HostName localhost
+    Port 2222
+    User me
+Host bbs bbs1
+	HostName bbs.example.com
+	User anthony
+Host bbs-root
+	HostName bbs.example.com
+	User root
+	Port 2202
+`
+
+describe('sshConfigServers', () => {
+  const servers = sshConfigServers(parseSshConfig(REAL_WORLD))
+
+  it('drops forges and this machine, keeps a tunnel on localhost', () => {
+    expect(servers.map((s) => s.alias)).toEqual(['dev2', 'seed3', 'desk', 'bbs', 'bbs-root'])
+  })
+
+  it('collapses aliases that reach the same HostName, port and user', () => {
+    expect(servers[0]!.aliases).toEqual(['dev2', 'dev', 'dev2.example.com', '203.0.113.7', 'apps.buffalo'])
+    expect(servers.find((s) => s.alias === 'bbs')!.aliases).toEqual(['bbs', 'bbs1'])
+  })
+
+  it('keeps a different user or port as its own server', () => {
+    expect(servers.find((s) => s.alias === 'bbs-root')).toMatchObject({ port: 2202, user: 'root', aliases: ['bbs-root'] })
+  })
+})
+
+describe('forge and loopback detection', () => {
+  it('knows the forges', () => {
+    expect(isGitForgeHost({ alias: 'github.com-x', hostName: 'github.com', user: null })).toBe(true)
+    expect(isGitForgeHost({ alias: 'codeberg.org', hostName: null, user: null })).toBe(true)
+    expect(isGitForgeHost({ alias: 'mirror', hostName: 'code.example.com', user: 'git' })).toBe(true)
+    expect(isGitForgeHost({ alias: 'web', hostName: 'web.example.com', user: 'deploy' })).toBe(false)
+  })
+
+  it('treats only port 22 on loopback as this machine', () => {
+    expect(isLoopbackHost({ alias: 'localhost', hostName: null, port: null })).toBe(true)
+    expect(isLoopbackHost({ alias: 'x', hostName: '127.0.0.1', port: 22 })).toBe(true)
+    expect(isLoopbackHost({ alias: 'tunnel', hostName: 'localhost', port: 2222 })).toBe(false)
+  })
+})
+
+describe('sshConfigConnections', () => {
+  it('lists one connection per server, with the other names as aliases', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'diskpush-ssh-config-'))
+    try {
+      const path = join(dir, 'config')
+      writeFileSync(path, REAL_WORLD)
+      const connections = sshConfigConnections({ DISKPUSH_SSH_CONFIG: path, USER: 'tester' })
+      expect(connections.map((c) => c.id)).toEqual([
+        'ssh-config:dev2',
+        'ssh-config:seed3',
+        'ssh-config:desk',
+        'ssh-config:bbs',
+        'ssh-config:bbs-root',
+      ])
+      expect(connections[0]!.aliases).toEqual(['dev', 'dev2.example.com', '203.0.113.7', 'apps.buffalo'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

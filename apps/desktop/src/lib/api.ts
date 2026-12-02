@@ -399,6 +399,9 @@ type Api = {
   }
   fleet: {
     servers(): Promise<IpcResult<Connection[]>>
+    syncSource(from?: string): Promise<
+      IpcResult<{ source: string; added: string[]; updated: string[]; removed: string[]; skipped: { id: string; reason: string }[] }>
+    >
     commands(): Promise<IpcResult<FleetCommand[]>>
     preview(request: FleetRequest): Promise<IpcResult<FleetPreview>>
     start(request: FleetRequest): Promise<IpcResult<{ runId: string; hosts: { connectionId: string }[] }>>

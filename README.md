@@ -98,6 +98,10 @@ diskpush ./dist/ production:/srv/app/ --dry-run
 # Do it
 diskpush ./dist/ production:/srv/app/
 
+# Load your fleet (an OpenDevice file) once, then hit every box in it
+diskpush fleet sync --from ~/ops/fleet/opendevice.json
+diskpush fleet run "uptime" --on fleet
+
 # Ask every production server what it needs
 diskpush fleet check --on tag:production
 

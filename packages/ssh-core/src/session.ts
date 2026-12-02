@@ -1,11 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { Client, type AnyAuthMethod, type ConnectConfig, type SFTPWrapper } from 'ssh2'
 import type { Connection } from '@diskpush/schemas'
 import { keyTypeOf, sha256Fingerprint } from './fingerprint.js'
 import { expandTilde, findAgentSocket, findDefaultIdentities } from './identity.js'
 import { appendKnownHost, readKnownHosts, verifyHostKey, type HostKeyVerdict } from './known-hosts.js'
+import { sshConfigConnections } from './ssh-config.js'
 
 export class SshError extends Error {
   constructor(message: string, readonly kind: SshErrorKind = 'connect') {
@@ -42,6 +44,61 @@ export type SessionOptions = {
   agentSocket?: string | undefined
   passphrase?: string | undefined
   password?: string | undefined
+  /**
+   * Looks up a jump host (`jumpHost`, ProxyJump) by name. Defaults to the
+   * ~/.ssh/config hosts, then `[user@]host[:port]`.
+   */
+  resolveJump?: (name: string) => Connection | null
+  /** Internal: how many jumps deep this connection is. */
+  jumpDepth?: number
+}
+
+/**
+ * A ProxyJump hop as a connection: an ssh_config alias if there is one,
+ * otherwise `[user@]host[:port]` as the current user with agent auth.
+ */
+/** True when a unix socket accepts a connection within a second. */
+export function socketAnswers(path: string, timeoutMs = 1000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection(path)
+    const done = (ok: boolean) => {
+      socket.destroy()
+      resolve(ok)
+    }
+    socket.setTimeout(timeoutMs, () => done(false))
+    socket.once('connect', () => done(true))
+    socket.once('error', () => done(false))
+  })
+}
+
+export function jumpConnection(spec: string, env: NodeJS.ProcessEnv = process.env): Connection {
+  const known = sshConfigConnections(env).find((c) => c.name === spec || c.aliases?.includes(spec))
+  if (known) return known
+  const match = /^(?:([^@]+)@)?(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(spec)
+  if (!match) throw new SshError(`Cannot read the jump host ${JSON.stringify(spec)}.`, 'connect')
+  const now = new Date().toISOString()
+  return {
+    id: `jump:${spec}`,
+    kind: 'ssh',
+    s3: null,
+    name: spec,
+    host: match[2]!.replace(/^\[|\]$/g, ''),
+    port: match[3] ? Number(match[3]) : 22,
+    username: match[1] ?? env.USER ?? 'root',
+    authType: 'agent',
+    keyPath: null,
+    defaultLocalPath: null,
+    defaultRemotePath: null,
+    jumpHost: null,
+    rsyncPath: null,
+    connectTimeoutSeconds: 15,
+    keepaliveSeconds: 30,
+    forwardAgent: false,
+    tags: [],
+    notes: '',
+    createdAt: now,
+    updatedAt: now,
+  }
 }
 
 export type ExecResult = {
@@ -81,9 +138,51 @@ export class SshSession {
   private constructor(
     private readonly client: Client,
     readonly connection: Pick<Connection, 'host' | 'port' | 'username'>,
+    private readonly via: SshSession | null = null,
   ) {}
 
   static async connect(connection: Connection, options: SessionOptions): Promise<SshSession> {
+    // A jump host first, then this connection tunnelled through it, the way
+    // `ssh -J` does it. `a,b` means a, then b, then here.
+    let via: SshSession | null = null
+    let sock: NodeJS.ReadableStream | undefined
+    if (connection.jumpHost) {
+      const depth = options.jumpDepth ?? 0
+      if (depth >= 4) throw new SshError('More than four jump hosts in a row; check for a ProxyJump loop.', 'connect')
+      const hops = connection.jumpHost.split(',').map((hop) => hop.trim()).filter(Boolean)
+      const last = hops.pop()!
+      const jump = options.resolveJump?.(last) ?? jumpConnection(last)
+      const jumpWithRest = hops.length > 0 ? { ...jump, jumpHost: hops.join(',') } : jump
+      via = await SshSession.connect(jumpWithRest, { ...options, jumpDepth: depth + 1 })
+      try {
+        sock = await via.forward(connection.host, connection.port)
+      } catch (error) {
+        via.close()
+        throw new SshError(`Jump host ${last} could not reach ${connection.host}:${connection.port}: ${(error as Error).message}`, 'connect')
+      }
+    }
+
+    try {
+      return await SshSession.connectDirect(connection, options, sock, via)
+    } catch (error) {
+      via?.close()
+      throw error
+    }
+  }
+
+  /** A TCP stream to host:port opened from this server, for tunnelling the next hop. */
+  private forward(host: string, port: number): Promise<NodeJS.ReadableStream> {
+    return new Promise((resolve, reject) => {
+      this.client.forwardOut('127.0.0.1', 0, host, port, (error, stream) => (error ? reject(error) : resolve(stream)))
+    })
+  }
+
+  private static async connectDirect(
+    connection: Connection,
+    options: SessionOptions,
+    sock: NodeJS.ReadableStream | undefined,
+    via: SshSession | null,
+  ): Promise<SshSession> {
     const client = new Client()
     const trusted = options.trustedKnownHostsPaths ?? [join(homedir(), '.ssh', 'known_hosts')]
     const knownHosts = [options.knownHostsPath, ...trusted.filter((p) => p !== options.knownHostsPath)].flatMap(readKnownHosts)
@@ -94,6 +193,7 @@ export class SshSession {
       username: connection.username,
       readyTimeout: connection.connectTimeoutSeconds * 1000,
       keepaliveInterval: connection.keepaliveSeconds ? connection.keepaliveSeconds * 1000 : 0,
+      ...(sock ? { sock: sock as ConnectConfig['sock'] } : {}),
     }
 
     if (connection.authType === 'agent') {
@@ -105,7 +205,12 @@ export class SshSession {
       // outright — while `ssh` to that same host from a terminal succeeded,
       // because it tries them all. An authHandler array is how ssh2 expresses
       // "try these, in this order".
-      const agent = options.agentSocket ?? findAgentSocket(existsSync)
+      // A socket file left behind by an agent that has since died still
+      // "exists", and ssh2 aborts the whole login on "Failed to connect to
+      // agent" instead of moving on to the keys, as ssh(1) does. So a found
+      // socket is only offered if something answers on it.
+      const found = options.agentSocket ?? findAgentSocket(existsSync)
+      const agent = found && (await socketAnswers(found)) ? found : null
       const identities = findDefaultIdentities(existsSync)
 
       if (!agent && identities.length === 0) {
@@ -214,7 +319,7 @@ export class SshSession {
     })
 
     await verified
-    return new SshSession(client, connection)
+    return new SshSession(client, connection, via)
   }
 
   exec(command: string): Promise<ExecResult> {
@@ -336,5 +441,6 @@ export class SshSession {
 
   close(): void {
     this.client.end()
+    this.via?.close()
   }
 }

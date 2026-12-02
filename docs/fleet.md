@@ -7,6 +7,8 @@ them — a package upgrade, a health check, a script you already have — and
 reports every server separately.
 
 ```bash
+diskpush fleet sync                       # load your fleet file, once
+diskpush fleet run "uptime" --on fleet    # every box in it
 diskpush fleet check --on tag:production
 diskpush fleet upgrade --on tag:production --sudo
 diskpush fleet run "systemctl reload nginx" --on 'web-*' --sudo
@@ -17,6 +19,55 @@ In the desktop app it is the **Fleet** tab, beside **Transfer**: tick the
 servers on the left, type a command or pick a recipe, watch each host report
 on its own. See [desktop.md](desktop.md#fleet).
 
+## Your fleet
+
+`~/.ssh/config` knows how to reach a box, not which boxes are your fleet: it
+also holds deploy-key aliases for GitHub, five names for one server, and boxes
+you cancelled months ago. So the fleet comes from an inventory instead: an
+[OpenDevice](https://logicsrc.com/docs/opendevice) JSON file listing the
+machines you run, with a status for each.
+
+```bash
+diskpush fleet sync --from ~/ops/fleet/opendevice.json   # or an https URL
+diskpush fleet sync                  # later: the source is remembered
+diskpush fleet sync --dry-run        # show what would be saved
+diskpush fleet servers --on fleet
+diskpush fleet run "uptime" --on fleet
+```
+
+`fleet sync` saves every **active** device as a connection tagged `fleet`,
+the device's own `tags`, and `device:<id>`. Standby and retired devices are
+left out, and a fleet connection whose device has left the file (or stopped
+being active) is removed; `--keep` keeps them. Connections you saved by hand
+are never touched.
+
+How each box is reached, in order:
+
+1. the `~/.ssh/config` Host named like the device's shell `access` entry
+   (this machine's own route: a tunnel, a jump host),
+2. that `access` entry (`host`, `port`, `user`, `identity_file`, `jump`); an
+   entry whose `gives` is not `shell` or `root` (an app on port 22) is skipped,
+3. a `~/.ssh/config` Host whose alias or HostName is one of the device's
+   names or addresses,
+4. the device's first hostname or IPv4, as you.
+
+Where the file comes from: `--from` (a path or an https URL), then
+`DISKPUSH_FLEET_SOURCE`, then the source the last sync used, then
+`~/src/profullstack/profullstack-web/ops/fleet/opendevice.json` if it exists.
+An https source can take `--token` (or `DISKPUSH_FLEET_TOKEN`), sent as
+`Authorization: Bearer`; the token is never stored.
+
+The desktop Fleet tab has a **Sync fleet** button that does the same thing
+and lists the fleet first.
+
+`fleet servers` shows where each server came from (`FROM`: `fleet`, `saved`
+or `ssh_config`). The `~/.ssh/config` part skips git forges (`github.com-*`,
+`gitlab.com`, `aur.archlinux.org`, any `User git`) and this machine, and
+collapses aliases for the same user@host:port into one entry; the other names
+are shown under `ALSO` and still select it. An ssh_config host a saved
+connection already reaches is folded into that connection the same way.
+`connections import` applies the same filtering.
+
 ## Choosing servers
 
 `--on` takes any number of terms, repeated or comma-separated. They are the
@@ -24,7 +75,8 @@ same terms the desktop's checkboxes and tag filter produce.
 
 ```text
 all                every server DiskPush knows about
-web-01             one, by name (or by id)
+fleet              every server `fleet sync` saved (same as tag:fleet)
+web-01             one, by name, alias (or by id)
 web-*              a glob over names, `*` and `?` only
 tag:production     every server carrying that tag
 host:10.0.0.*      a glob over hostnames

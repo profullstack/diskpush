@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import type { DiskPushStore } from '@diskpush/database'
 import { knownHostsPath } from '@diskpush/database'
-import { expandTilde, parseSshConfig, probeConnection, SshSession } from '@diskpush/ssh-core'
+import { expandTilde, parseSshConfig, probeConnection, sshConfigServers, SshSession } from '@diskpush/ssh-core'
 import { S3_SECRET_NAME, parseS3Url, s3ClientFor, s3DisplayFields } from '@diskpush/s3-core'
 import { isS3Connection, type S3ConnectionSettings } from '@diskpush/schemas'
 import { EXIT } from '../exit-codes.js'
@@ -269,7 +269,11 @@ async function importConnections(parsed: ParsedArgv, store: DiskPushStore, outpu
     return failure(output, `Could not read ${path}: ${(error as Error).message}`, EXIT.configuration)
   }
 
-  const hosts = parseSshConfig(contents).filter((host) => host.hostName || host.user)
+  // One connection per real server: git forges and this machine are skipped,
+  // and aliases for the same user@host:port collapse into the first.
+  const all = parseSshConfig(contents).filter((host) => host.hostName || host.user)
+  const hosts = sshConfigServers(all)
+  const skipped = [...new Set(all.map((host) => host.alias))].length - hosts.reduce((n, host) => n + host.aliases.length, 0)
   const imported: string[] = []
   for (const host of hosts) {
     // An ssh_config alias never replaces a saved bucket of the same name (and orphans its secret).
@@ -291,13 +295,16 @@ async function importConnections(parsed: ParsedArgv, store: DiskPushStore, outpu
       keepaliveSeconds: host.serverAliveInterval ?? 30,
       forwardAgent: false,
       tags: ['imported'],
-      notes: `Imported from ${path}`,
+      notes: host.aliases.length > 1 ? `Imported from ${path} (also: ${host.aliases.slice(1).join(', ')})` : `Imported from ${path}`,
     })
     imported.push(host.alias)
   }
 
-  if (output.isJson) output.json({ status: 'ok', imported })
-  else output.line(`Imported ${imported.length} host(s) from ${path}: ${imported.join(', ')}`)
+  if (output.isJson) output.json({ status: 'ok', imported, skipped })
+  else {
+    output.line(`Imported ${imported.length} host(s) from ${path}: ${imported.join(', ')}`)
+    if (skipped > 0) output.line(`Skipped ${skipped} git forge or localhost entr${skipped === 1 ? 'y' : 'ies'}.`)
+  }
   return EXIT.ok
 }
 
