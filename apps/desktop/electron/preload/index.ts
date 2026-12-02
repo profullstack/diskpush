@@ -60,6 +60,7 @@ const api = {
   },
   fleet: {
     servers: () => call(IPC.fleetServers),
+    syncSource: (from?: string) => call(IPC.fleetSource, from ? { from } : undefined),
     commands: () => call(IPC.fleetCommands),
     preview: (request: unknown) => call(IPC.fleetPreview, request),
     start: (request: unknown) => call(IPC.fleetStart, request),

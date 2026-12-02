@@ -103,57 +103,138 @@ function applySetting(host: SshConfigHost, key: string, value: string): void {
 }
 
 /**
+ * Git hosting services. A `Host github.com-myrepo` block exists to pick a
+ * deploy key for `git push`; it has no shell, and listing thirty of them as
+ * "servers" buries the real ones.
+ */
+const GIT_FORGES = [
+  'github.com',
+  'ssh.github.com',
+  'gitlab.com',
+  'altssh.gitlab.com',
+  'bitbucket.org',
+  'altssh.bitbucket.org',
+  'codeberg.org',
+  'git.sr.ht',
+  'aur.archlinux.org',
+  'ssh.dev.azure.com',
+  'vs-ssh.visualstudio.com',
+  'source.developers.google.com',
+]
+
+function isForgeName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return GIT_FORGES.some((forge) => lower === forge || lower.startsWith(`${forge}-`) || lower.startsWith(`${forge}_`) || lower.endsWith(`.${forge}`))
+}
+
+/** True for an ssh_config entry that reaches a git forge rather than a server you can run commands on. */
+export function isGitForgeHost(host: Pick<SshConfigHost, 'alias' | 'hostName' | 'user'>): boolean {
+  if (isForgeName(host.hostName ?? host.alias)) return true
+  if (!host.hostName && isForgeName(host.alias)) return true
+  // `git@` and `aur@` are the forge convention; nobody runs a fleet as `git`.
+  return host.user === 'git' || host.user === 'aur'
+}
+
+/** True for this machine itself. The desktop app has its own local target and the CLI has local paths. */
+export function isLoopbackHost(host: Pick<SshConfigHost, 'alias' | 'hostName' | 'port'>): boolean {
+  const name = (host.hostName ?? host.alias).toLowerCase()
+  const loopback = name === 'localhost' || name === '::1' || name.startsWith('127.') || name === 'localhost.localdomain'
+  // `HostName localhost` on a non-default port is a tunnel to somewhere else
+  // (a reverse tunnel from a desktop, say), not this machine.
+  return loopback && (host.port === null || host.port === 22)
+}
+
+export type SshConfigServer = SshConfigHost & {
+  /** Every alias that reaches the same HostName, port and user, first one first. */
+  aliases: string[]
+}
+
+/**
+ * One entry per real target.
+ *
+ * ~/.ssh/config commonly names one box five ways (`Host dev2 dev dev2.example.com
+ * 203.0.113.7 apps.buffalo`), and listing each alias as its own server makes
+ * `--on all` run the command five times on the same machine. Aliases that
+ * resolve to the same HostName, port and user collapse into the first one;
+ * the others are kept in `aliases` so they still select it.
+ *
+ * Git forges and this machine itself are dropped: neither is a server.
+ */
+export function sshConfigServers(hosts: readonly SshConfigHost[]): SshConfigServer[] {
+  const seen = new Set<string>()
+  const byTarget = new Map<string, SshConfigServer>()
+
+  for (const host of hosts) {
+    if (!host.hostName && !host.user) continue
+    // ~/.ssh/config really does list some aliases more than once, and the
+    // first block wins, as it does for ssh(1).
+    if (seen.has(host.alias)) continue
+    seen.add(host.alias)
+    if (isGitForgeHost(host) || isLoopbackHost(host)) continue
+
+    const key = `${(host.hostName ?? host.alias).toLowerCase()}:${host.port ?? 22}:${host.user ?? ''}`
+    const existing = byTarget.get(key)
+    if (existing) existing.aliases.push(host.alias)
+    else byTarget.set(key, { ...host, aliases: [host.alias] })
+  }
+
+  return [...byTarget.values()]
+}
+
+/** The path `sshConfigConnections` reads. */
+export function sshConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  return env.DISKPUSH_SSH_CONFIG ?? join(homedir(), '.ssh', 'config')
+}
+
+/** Every Host block in ~/.ssh/config, or none when it cannot be read. */
+export function readSshConfigHosts(env: NodeJS.ProcessEnv = process.env): SshConfigHost[] {
+  try {
+    return parseSshConfig(readFileSync(sshConfigPath(env), 'utf8'))
+  } catch {
+    return []
+  }
+}
+
+/**
  * The hosts in ~/.ssh/config, shaped as unsaved connections.
  *
  * Shared by the CLI and the desktop app so both offer the same servers. They
  * are not persisted: the id records where each came from, and a saved
  * connection of the same name takes precedence, because it carries a port, a
  * key and a default path that an ssh_config entry does not.
+ *
+ * One connection per target (see `sshConfigServers`): its name is the first
+ * alias and `aliases` holds the rest.
  */
 export function sshConfigConnections(env: NodeJS.ProcessEnv = process.env): Connection[] {
-  const path = env.DISKPUSH_SSH_CONFIG ?? join(homedir(), '.ssh', 'config')
-
-  let contents: string
-  try {
-    contents = readFileSync(path, 'utf8')
-  } catch {
-    return []
-  }
-
+  const path = sshConfigPath(env)
   const now = new Date().toISOString()
-  const seen = new Set<string>()
 
-  return parseSshConfig(contents)
-    .filter((host) => host.hostName || host.user)
-    .filter((host) => {
-      // ~/.ssh/config really does list some aliases more than once.
-      if (seen.has(host.alias)) return false
-      seen.add(host.alias)
-      return true
-    })
-    .map((host): Connection => {
-      const identity = host.identityFile ? expandTilde(host.identityFile) : null
-      return {
-        id: `ssh-config:${host.alias}`,
-        kind: 'ssh',
-        s3: null,
-        name: host.alias,
-        host: host.hostName ?? host.alias,
-        port: host.port ?? 22,
-        username: host.user ?? env.USER ?? 'root',
-        authType: identity ? 'key' : 'agent',
-        keyPath: identity,
-        defaultLocalPath: null,
-        defaultRemotePath: null,
-        jumpHost: host.proxyJump,
-        rsyncPath: null,
-        connectTimeoutSeconds: 15,
-        keepaliveSeconds: host.serverAliveInterval ?? 30,
-        forwardAgent: false,
-        tags: ['ssh-config'],
-        notes: `From ${path}`,
-        createdAt: now,
-        updatedAt: now,
-      }
-    })
+  return sshConfigServers(readSshConfigHosts(env)).map((host): Connection => {
+    const identity = host.identityFile ? expandTilde(host.identityFile) : null
+    const others = host.aliases.slice(1)
+    return {
+      id: `ssh-config:${host.alias}`,
+      kind: 'ssh',
+      s3: null,
+      name: host.alias,
+      aliases: others,
+      host: host.hostName ?? host.alias,
+      port: host.port ?? 22,
+      username: host.user ?? env.USER ?? 'root',
+      authType: identity ? 'key' : 'agent',
+      keyPath: identity,
+      defaultLocalPath: null,
+      defaultRemotePath: null,
+      jumpHost: host.proxyJump,
+      rsyncPath: null,
+      connectTimeoutSeconds: 15,
+      keepaliveSeconds: host.serverAliveInterval ?? 30,
+      forwardAgent: false,
+      tags: ['ssh-config'],
+      notes: others.length > 0 ? `From ${path} (also: ${others.join(', ')})` : `From ${path}`,
+      createdAt: now,
+      updatedAt: now,
+    }
+  })
 }

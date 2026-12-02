@@ -35,7 +35,8 @@ COMMANDS
   fleet script FILE       run a local script file on every selected server
   fleet upgrade           install pending package updates, per host
   fleet check             what each server needs: updates, reboot, disk
-  fleet servers           what --on can select, with tags
+  fleet servers           what --on can select, with tags and where each came from
+  fleet sync [--from F]   save the servers in your fleet file (OpenDevice), tagged fleet
   fleet commands          saved commands and built-in recipes
   fleet runs / show ID    fleet history, and one run's full output
 
@@ -143,6 +144,8 @@ EXAMPLES
   diskpush mirror ./site/ prod:/var/www/site/ --exclude-preset node
   diskpush sync ./data/ prod:/data/ -- -aHAX --checksum
 
+  diskpush fleet sync --from ~/ops/fleet/opendevice.json
+  diskpush fleet run "uptime" --on fleet
   diskpush fleet check --on tag:production
   diskpush fleet upgrade --on tag:production --sudo --concurrency 2
   diskpush fleet run "systemctl reload nginx" --on web-* --sudo

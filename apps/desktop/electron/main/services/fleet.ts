@@ -1,15 +1,22 @@
 import { randomUUID } from 'node:crypto'
 import type { WebContents } from 'electron'
 import {
+  applyFleetPlan,
   BUILTIN_RECIPES,
   checkFleet,
+  FLEET_SOURCE_SETTING,
   inspectScript,
+  loadFleetSource,
+  mergeSshConfigConnections,
+  planFleetConnections,
+  resolveFleetSource,
   runFleet,
+  type FleetSyncResult,
   type Hazard,
   type SudoMode,
 } from '@diskpush/fleet-core'
 import { isS3Connection, type Connection, type FleetCommand, type FleetHostResult, type FleetList, type HostUpdateReport } from '@diskpush/schemas'
-import { sshConfigConnections, type SshSession } from '@diskpush/ssh-core'
+import { readSshConfigHosts, sshConfigConnections, type SshSession } from '@diskpush/ssh-core'
 import { userInfo } from 'node:os'
 import { IPC, type FleetRequest } from '../../shared/contract.js'
 import { dropSession, sessionFor } from './sessions.js'
@@ -69,7 +76,8 @@ type RunningFleet = { runId: string; controller: AbortController }
 const running = new Map<string, RunningFleet>()
 
 /**
- * Saved connections plus ~/.ssh/config hosts, saved winning a name clash.
+ * The servers the Fleet tab offers: localhost, the synced fleet, other saved
+ * connections, then ~/.ssh/config hosts no saved connection already covers.
  *
  * S3 buckets are left out: Fleet runs commands over SSH and Fleet Sync fans a
  * path out to servers, and a bucket has no shell for either. Leaving them out
@@ -78,15 +86,31 @@ const running = new Map<string, RunningFleet>()
 export async function fleetServers(): Promise<Connection[]> {
   const all = await (await store()).listConnections()
   // A bucket's name still shadows an ssh_config host of the same name, as any
-  // saved connection does.
-  const savedNames = new Set(all.map((connection) => connection.name))
-  const saved = all.filter((connection) => !isS3Connection(connection))
-  // localhost first, then saved connections, then ~/.ssh/config hosts.
-  return [
-    localhostConnection(),
-    ...saved,
-    ...sshConfigConnections().filter((host) => !savedNames.has(host.name)),
-  ]
+  // saved connection does, so it is merged first and dropped after.
+  const merged = mergeSshConfigConnections(all, sshConfigConnections()).filter((connection) => !isS3Connection(connection))
+  return [localhostConnection(), ...merged]
+}
+
+/**
+ * "Sync fleet": the same as `diskpush fleet sync`. Reads the fleet file
+ * (the given source, else the saved one, else the default), saves its active
+ * devices as connections tagged `fleet` and removes fleet connections whose
+ * device left the file.
+ */
+export async function syncFleetSource(from?: string): Promise<FleetSyncResult & { source: string }> {
+  const db = await store()
+  const saved = await db.getSetting<string | null>(FLEET_SOURCE_SETTING, null)
+  const source = resolveFleetSource(from, saved)
+  if (!source) {
+    throw new Error(
+      'No fleet file. Run `diskpush fleet sync --from PATH_OR_URL` once (an OpenDevice JSON file); the app uses the same source.',
+    )
+  }
+  const fleet = await loadFleetSource(source, { token: process.env.DISKPUSH_FLEET_TOKEN ?? null })
+  const plan = planFleetConnections(fleet, { sshConfig: readSshConfigHosts(), origin: source })
+  const result = await applyFleetPlan(db, plan)
+  await db.setSetting(FLEET_SOURCE_SETTING, source)
+  return { ...result, source }
 }
 
 export async function fleetCommands(): Promise<FleetCommand[]> {

@@ -57,7 +57,12 @@ export function sshConfigHosts(env: NodeJS.ProcessEnv = process.env): Connection
 }
 
 export function sshConfigConnection(alias: string, env: NodeJS.ProcessEnv = process.env): Connection | null {
-  return sshConfigConnections(env).find((connection) => connection.name === alias) ?? null
+  const connections = sshConfigConnections(env)
+  return (
+    connections.find((connection) => connection.name === alias) ??
+    connections.find((connection) => connection.aliases?.includes(alias)) ??
+    null
+  )
 }
 
 export async function resolveEndpoint(store: DiskPushStore, input: string): Promise<ResolvedEndpoint> {

@@ -100,6 +100,8 @@ export function FleetView({ onAddServer }: { onAddServer: () => void }) {
   const [checking, setChecking] = useState(false)
   const [reports, setReports] = useState<HostUpdateReport[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [syncingFleet, setSyncingFleet] = useState(false)
+  const [fleetNote, setFleetNote] = useState<string | null>(null)
   const [finished, setFinished] = useState<{ succeeded: number; failed: number; skipped: number } | null>(null)
 
   const running = runId !== null && finished === null
@@ -130,6 +132,23 @@ export function FleetView({ onAddServer }: { onAddServer: () => void }) {
 
   useEffect(() => {
     void refresh()
+  }, [refresh])
+
+  /** "Sync fleet": the same as `diskpush fleet sync`, then reload the list. */
+  const syncFleet = useCallback(async () => {
+    setSyncingFleet(true)
+    setFleetNote(null)
+    try {
+      const result = await unwrap(api()?.fleet.syncSource())
+      const counts = `${result.added.length} added, ${result.updated.length} updated, ${result.removed.length} removed`
+      setFleetNote(`Fleet synced: ${counts}.`)
+      setTagFilter('fleet')
+      await refresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setSyncingFleet(false)
+    }
   }, [refresh])
 
   // Keep the draft current. Cheap, and it is the difference between closing
@@ -393,12 +412,26 @@ export function FleetView({ onAddServer }: { onAddServer: () => void }) {
             <span className="text-[11px] font-medium uppercase tracking-wide text-faint">
               Servers {servers.length > 0 ? `· ${selected.size}/${servers.length}` : ''}
             </span>
-            {visible.length > 0 ? (
-              <Button variant="ghost" size="xs" onClick={selectAllVisible} className="text-[11px]">
-                {visible.every((server) => selected.has(server.id)) ? 'None' : 'All'}
+            <span className="flex items-center gap-0.5">
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => void syncFleet()}
+                disabled={syncingFleet || running}
+                title="Load your fleet file (OpenDevice) and save its active servers, tagged fleet. Same as `diskpush fleet sync`."
+                className="gap-1 text-[11px]"
+              >
+                <RefreshCw className={`size-3 ${syncingFleet ? 'animate-spin' : ''}`} />
+                Sync fleet
               </Button>
-            ) : null}
+              {visible.length > 0 ? (
+                <Button variant="ghost" size="xs" onClick={selectAllVisible} className="text-[11px]">
+                  {visible.every((server) => selected.has(server.id)) ? 'None' : 'All'}
+                </Button>
+              ) : null}
+            </span>
           </div>
+          {fleetNote ? <p className="shrink-0 px-3 pb-1.5 text-[10.5px] text-faint">{fleetNote}</p> : null}
 
           {/*
             Saved lists first, then tags. A tag says what a server *is*; a list
@@ -516,7 +549,12 @@ export function FleetView({ onAddServer }: { onAddServer: () => void }) {
                     disabled={running}
                   />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[12.5px]">{server.name}</span>
+                    <span className="flex items-center gap-1 truncate text-[12.5px]">
+                      {server.name}
+                      {(server.tags ?? []).includes('fleet') ? (
+                        <span className="rounded-sm bg-primary/10 px-1 text-[9.5px] uppercase tracking-wide text-primary">fleet</span>
+                      ) : null}
+                    </span>
                     <span className="block truncate text-[10.5px] text-faint">
                       {server.username}@{server.host}
                     </span>

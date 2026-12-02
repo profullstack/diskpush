@@ -47,6 +47,12 @@ export const ConnectionSchema = z.object({
   forwardAgent: z.boolean().default(false),
   tags: z.array(z.string()).default([]),
   notes: z.string().default(''),
+  /**
+   * Other names that select this connection (`--on dev` for a host whose
+   * ssh_config block reads `Host dev2 dev`). Not stored: filled in by whoever
+   * builds the connection from a source that has them.
+   */
+  aliases: z.array(z.string()).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 })

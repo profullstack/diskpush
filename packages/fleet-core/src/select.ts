@@ -8,7 +8,8 @@ import type { Connection } from '@diskpush/schemas'
  * small and predictable, and it refuses rather than guesses.
  *
  *   all                every saved connection
- *   web-01             one connection, by name or id
+ *   fleet              every server `diskpush fleet sync` saved (same as tag:fleet)
+ *   web-01             one connection, by name, alias or id
  *   web-*              a glob over names
  *   tag:production     every connection carrying that tag
  *   host:10.0.0.*      a glob over hostnames
@@ -53,6 +54,9 @@ export function globMatch(pattern: string, value: string): boolean {
 
 function matchesTerm(term: string, connection: Connection): boolean {
   if (term === 'all' || term === '*') return true
+  // `fleet` is the synced fleet. A server literally named "fleet" still
+  // matches by name below.
+  if (term.toLowerCase() === 'fleet' && connection.tags.some((tag) => tag.toLowerCase() === 'fleet')) return true
 
   if (term.startsWith('tag:')) {
     const tag = term.slice(4).toLowerCase()
@@ -66,7 +70,8 @@ function matchesTerm(term: string, connection: Connection): boolean {
   // An exact id match first: ids are opaque and should never be glob-matched
   // into a neighbour.
   if (connection.id === term) return true
-  return globMatch(term, connection.name)
+  if (globMatch(term, connection.name)) return true
+  return (connection.aliases ?? []).some((alias) => globMatch(term, alias))
 }
 
 /**

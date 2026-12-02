@@ -2,7 +2,7 @@ import { lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 
 import { homedir } from 'node:os'
 import { isAbsolute, join, posix, resolve } from 'node:path'
 import { ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
-import { expandTilde, probeConnection, parseSshConfig, sshConfigConnections } from '@diskpush/ssh-core'
+import { expandTilde, probeConnection, parseSshConfig, sshConfigConnections, sshConfigServers } from '@diskpush/ssh-core'
 import { isS3Connection, type S3Connection } from '@diskpush/schemas'
 import { z } from 'zod'
 import {
@@ -48,6 +48,7 @@ import {
   removeFleetCommand,
   saveFleetCommand,
   fleetServers,
+  syncFleetSource,
   removeFleetList,
   renameFleetList,
   saveFleetList,
@@ -195,7 +196,9 @@ export function registerIpc(): void {
 
   handle(IPC.connectionsImport, z.object({ path: PathSchema.optional() }), async ({ path }) => {
     const target = path ? resolveLocalPath(path) : join(homedir(), '.ssh', 'config')
-    const hosts = parseSshConfig(await readFile(target, 'utf8')).filter((host) => host.hostName || host.user)
+    // One per real server: forges and this machine are skipped, aliases of
+    // the same user@host:port collapse into the first (as the CLI does).
+    const hosts = sshConfigServers(parseSshConfig(await readFile(target, 'utf8')))
     const db = await store()
     const imported: string[] = []
 
@@ -220,7 +223,7 @@ export function registerIpc(): void {
         keepaliveSeconds: host.serverAliveInterval ?? 30,
         forwardAgent: false,
         tags: ['imported'],
-        notes: `Imported from ${target}`,
+        notes: host.aliases.length > 1 ? `Imported from ${target} (also: ${host.aliases.slice(1).join(', ')})` : `Imported from ${target}`,
       })
       imported.push(host.alias)
     }
@@ -416,6 +419,10 @@ export function registerIpc(): void {
   // --- fleet ---------------------------------------------------------------
 
   handle(IPC.fleetServers, z.undefined(), async () => fleetServers())
+
+  handle(IPC.fleetSource, z.object({ from: z.string().min(1).max(4096).optional() }).optional(), async (input) =>
+    syncFleetSource(input?.from),
+  )
 
   handle(IPC.fleetCommands, z.undefined(), async () => fleetCommands())
 

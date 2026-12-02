@@ -45,6 +45,8 @@ export const IPC = {
   profilesRemove: 'profiles:remove',
 
   fleetServers: 'fleet:servers',
+  /** Load the fleet file (OpenDevice) and save its active devices as connections tagged `fleet`. */
+  fleetSource: 'fleet:source-sync',
   fleetCommands: 'fleet:commands',
   fleetPreview: 'fleet:preview',
   fleetStart: 'fleet:start',

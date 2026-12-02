@@ -3,8 +3,15 @@ import { readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { knownHostsPath, type DiskPushStore } from '@diskpush/database'
 import {
+  applyFleetPlan,
   BUILTIN_RECIPES,
   buildUpgradeScript,
+  FLEET_SOURCE_SETTING,
+  FleetSourceError,
+  loadFleetSource,
+  mergeSshConfigConnections,
+  planFleetConnections,
+  resolveFleetSource,
   checkFleet,
   copyRecipe,
   describeHazards,
@@ -27,7 +34,7 @@ import {
   type FleetInterpreter,
   type HostUpdateReport,
 } from '@diskpush/schemas'
-import { SshSession } from '@diskpush/ssh-core'
+import { readSshConfigHosts, SshSession } from '@diskpush/ssh-core'
 import { EXIT } from '../exit-codes.js'
 import { formatDuration, table } from '../format.js'
 import { failure, type Output } from '../output.js'
@@ -51,6 +58,7 @@ export async function runFleetCommand(parsed: ParsedArgv, store: DiskPushStore, 
     // --json it has to come back as JSON like every other failure rather than
     // as a bare line on stderr from the top-level handler.
     if (error instanceof SelectionError) return failure(output, error.message, EXIT.configuration)
+    if (error instanceof FleetSourceError) return failure(output, error.message, EXIT.configuration)
     if (error instanceof ArgvError) return failure(output, error.message, EXIT.usage)
     throw error
   }
@@ -73,6 +81,8 @@ async function dispatch(parsed: ParsedArgv, store: DiskPushStore, output: Output
     case 'servers':
     case 'targets':
       return fleetServers(parsed, store, output)
+    case 'sync':
+      return fleetSync(parsed, store, output)
     case 'commands':
       return fleetCommands(parsed, store, output)
     case 'lists':
@@ -86,7 +96,7 @@ async function dispatch(parsed: ParsedArgv, store: DiskPushStore, output: Output
       return failure(
         output,
         `Unknown subcommand ${JSON.stringify(subcommand)}. ` +
-          'Try: run, script, upgrade, check, servers, lists, commands, runs, show.',
+          'Try: run, script, upgrade, check, servers, sync, lists, commands, runs, show.',
         EXIT.usage,
       )
   }
@@ -97,16 +107,19 @@ async function dispatch(parsed: ParsedArgv, store: DiskPushStore, output: Output
 /**
  * Everything a fleet command may run on.
  *
- * Saved connections and `~/.ssh/config` hosts, with saved winning on a name
- * clash. Including ssh_config matters: most people already have their servers
- * in that file, and making them re-enter twenty hosts before the first fleet
+ * Saved connections (the synced fleet first) and `~/.ssh/config` hosts. An
+ * ssh_config host is hidden when a saved connection has its name or reaches
+ * the same user@host:port, and its aliases then select the saved one.
+ * Including ssh_config matters: most people already have their servers in
+ * that file, and making them re-enter twenty hosts before the first fleet
  * command is how a feature goes unused.
  */
 async function availableConnections(store: DiskPushStore): Promise<Connection[]> {
-  // A bucket has no shell to run a command in.
-  const saved = (await store.listConnections()).filter((connection) => connection.kind !== 's3')
-  const savedNames = new Set(saved.map((connection) => connection.name))
-  return [...saved, ...sshConfigHosts().filter((host) => !savedNames.has(host.name))]
+  // A bucket has no shell to run a command in, but its name still shadows an
+  // ssh_config host of the same name.
+  const all = await store.listConnections()
+  const merged = mergeSshConfigConnections(all, sshConfigHosts())
+  return merged.filter((connection) => connection.kind !== 's3')
 }
 
 type Targets = { connections: Connection[]; selector: string[] }
@@ -128,9 +141,13 @@ async function resolveTargets(parsed: ParsedArgv, store: DiskPushStore, fallback
   if (selection.unmatched.length > 0) {
     // A typo'd host is not a smaller fleet. Refusing here is the difference
     // between "upgraded 11 of 12" and "upgraded 11, silently skipped one".
+    const fleetHint = selection.unmatched.some((term) => /^!?(fleet|tag:fleet)$/i.test(term))
+      ? ' Nothing is tagged fleet yet: run `diskpush fleet sync` to load your fleet file.'
+      : ''
     throw new SelectionError(
       `No server matches ${selection.unmatched.map((term) => JSON.stringify(term)).join(', ')}. ` +
-        'Run `diskpush fleet servers` to see the names and tags DiskPush knows about.',
+        'Run `diskpush fleet servers` to see the names and tags DiskPush knows about.' +
+        fleetHint,
     )
   }
   if (selection.matched.length === 0) {
@@ -759,26 +776,103 @@ async function fleetServers(parsed: ParsedArgv, store: DiskPushStore, output: Ou
   const shown = selector.length > 0 ? (await resolveSelector(selector, store, available)).matched : available
 
   if (output.isJson) {
-    output.json({ status: 'ok', servers: shown })
+    output.json({ status: 'ok', servers: shown.map((connection) => ({ ...connection, from: connectionOrigin(connection) })) })
     return EXIT.ok
   }
   if (shown.length === 0) {
-    output.line('No servers. Add one with `diskpush connections add NAME user@host`, or import ~/.ssh/config.')
+    output.line(
+      'No servers. Load your fleet with `diskpush fleet sync`, add one with ' +
+        '`diskpush connections add NAME user@host`, or import ~/.ssh/config.',
+    )
     return EXIT.ok
   }
 
-  const savedIds = new Set((await store.listConnections()).map((connection) => connection.id))
   output.line(
     table(
       shown.map((connection) => [
         connection.name,
         `${connection.username}@${connection.host}:${connection.port}`,
-        connection.tags.join(',') || '-',
-        savedIds.has(connection.id) ? 'saved' : 'ssh_config',
+        connection.tags.filter((tag) => tag !== 'ssh-config').join(',') || '-',
+        connectionOrigin(connection),
+        abbreviate((connection.aliases ?? []).join(','), 40) || '-',
       ]),
-      ['SERVER', 'TARGET', 'TAGS', 'FROM'],
+      ['SERVER', 'TARGET', 'TAGS', 'FROM', 'ALSO'],
     ),
   )
+  if (selector.length === 0 && !shown.some((connection) => connectionOrigin(connection) === 'fleet')) {
+    output.line()
+    output.line('No fleet loaded. `diskpush fleet sync` saves the servers in your fleet file; then use --on fleet.')
+  }
+  return EXIT.ok
+}
+
+/** Where a server in the list came from: the synced fleet, saved by hand, or ~/.ssh/config. */
+function connectionOrigin(connection: Connection): 'fleet' | 'saved' | 'ssh_config' {
+  if (connection.id.startsWith('ssh-config:')) return 'ssh_config'
+  return connection.tags.includes('fleet') ? 'fleet' : 'saved'
+}
+
+function abbreviate(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value
+}
+
+/**
+ * `diskpush fleet sync [--from PATH|URL] [--token TOKEN] [--keep] [--dry-run]`
+ *
+ * Reads an OpenDevice fleet file and saves every active device as a
+ * connection tagged `fleet`. The source is remembered, so later syncs need
+ * no flag. Fleet connections whose device left the file are removed unless
+ * --keep is given; servers saved by hand are never touched.
+ */
+async function fleetSync(parsed: ParsedArgv, store: DiskPushStore, output: Output): Promise<number> {
+  const explicit = flagValue(parsed, '--from') ?? parsed.positionals[1] ?? null
+  const saved = await store.getSetting<string | null>(FLEET_SOURCE_SETTING, null)
+  const source = resolveFleetSource(explicit, saved)
+  if (!source) {
+    return failure(
+      output,
+      'No fleet file. Point at one with `diskpush fleet sync --from PATH_OR_URL` (an OpenDevice JSON file, ' +
+        'https://logicsrc.com/docs/opendevice); it is remembered for next time. DISKPUSH_FLEET_SOURCE works too.',
+      EXIT.configuration,
+    )
+  }
+
+  const token = flagValue(parsed, '--token') ?? process.env.DISKPUSH_FLEET_TOKEN ?? null
+  const fleet = await loadFleetSource(source, { token })
+  const plan = planFleetConnections(fleet, { sshConfig: readSshConfigHosts(), origin: source })
+  const dryRun = hasFlag(parsed, '--dry-run')
+
+  if (dryRun) {
+    if (output.isJson) output.json({ status: 'ok', dryRun: true, source, connections: plan.connections, skipped: plan.skipped })
+    else {
+      output.line(`Would save ${plan.connections.length} fleet server(s) from ${source}:`)
+      output.line(
+        table(
+          plan.connections.map((c) => [c.name, `${c.username}@${c.host}:${c.port}`, c.tags.join(','), c.jumpHost ?? '-']),
+          ['SERVER', 'TARGET', 'TAGS', 'JUMP'],
+        ),
+      )
+      for (const skip of plan.skipped) output.line(`skipped ${skip.id}: ${skip.reason}`)
+    }
+    return EXIT.ok
+  }
+
+  const result = await applyFleetPlan(store, plan, { prune: !hasFlag(parsed, '--keep') })
+  if (explicit || process.env.DISKPUSH_FLEET_SOURCE === undefined) await store.setSetting(FLEET_SOURCE_SETTING, source)
+
+  if (output.isJson) {
+    output.json({ status: 'ok', source, ...result })
+    return EXIT.ok
+  }
+  output.line(
+    `Fleet synced from ${source}: ${result.added.length} added, ${result.updated.length} updated, ` +
+      `${result.removed.length} removed.`,
+  )
+  if (result.added.length > 0) output.line(`  added:   ${result.added.join(', ')}`)
+  if (result.updated.length > 0) output.line(`  updated: ${result.updated.join(', ')}`)
+  if (result.removed.length > 0) output.line(`  removed: ${result.removed.join(', ')}`)
+  for (const skip of result.skipped) output.line(`  skipped ${skip.id}: ${skip.reason}`)
+  output.line('Run a command on all of them with: diskpush fleet run "uptime" --on fleet')
   return EXIT.ok
 }
 
