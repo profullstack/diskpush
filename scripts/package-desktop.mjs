@@ -66,7 +66,11 @@ console.log('checking the staged CLI starts...')
 run('node', [join(stagedCli, 'dist/bin.js'), '--version'], stage)
 
 mkdirSync(buildTmp, { recursive: true })
-const targets = process.argv.slice(3).length > 0 ? process.argv.slice(3) : ['AppImage', 'deb', 'tar.gz']
+const mac = process.platform === 'darwin'
+// On macOS only the unpacked .app is built here; scripts/package-mac.sh signs
+// and zips it. See that script for why electron-builder does not do either.
+const defaults = mac ? ['dir'] : ['AppImage', 'deb', 'tar.gz']
+const targets = process.argv.slice(3).length > 0 ? process.argv.slice(3) : defaults
 
 console.log(`packaging: ${targets.join(', ')}`)
 // --publish never: CI=true (needed so pnpm does not stop for a TTY prompt)
@@ -74,15 +78,21 @@ console.log(`packaging: ${targets.join(', ')}`)
 // fails the build after every artifact has already been written correctly.
 run(
   './node_modules/.bin/electron-builder',
-  ['--linux', ...targets, '--publish', 'never', `-c.directories.output=${outDir}`],
+  [mac ? '--mac' : '--linux', ...targets, '--publish', 'never', `-c.directories.output=${outDir}`],
   stage,
-  { TMPDIR: buildTmp },
+  { TMPDIR: buildTmp, ...(mac ? { CSC_IDENTITY_AUTO_DISCOVERY: 'false' } : {}) },
 )
 
-const packagedCli = join(outDir, 'linux-unpacked/resources/cli')
+const macDir = process.arch === 'arm64' ? 'mac-arm64' : 'mac'
+const packagedCli = mac
+  ? join(outDir, macDir, 'DiskPush.app/Contents/Resources/cli')
+  : join(outDir, 'linux-unpacked/resources/cli')
 const packagedCliDatabase = join(packagedCli, 'node_modules/@diskpush/database/package.json')
 if (!existsSync(packagedCliDatabase)) {
   console.error('electron-builder omitted the CLI runtime dependencies from resources/cli.')
+  for (const dir of [join(stagedCli, 'node_modules/@diskpush'), packagedCli, join(packagedCli, 'node_modules'), join(packagedCli, 'node_modules/@diskpush')]) {
+    try { execFileSync('ls', ['-la', dir], { stdio: 'inherit' }) } catch {}
+  }
   process.exit(1)
 }
 console.log('checking the packaged CLI starts...')

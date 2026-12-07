@@ -94,7 +94,9 @@ try {
 
   mkdirSync(outDir, { recursive: true })
   console.log(`packing ${name}.tar.gz ...`)
-  run('tar', ['-czf', join(outDir, `${name}.tar.gz`), '-C', work, '--transform', `s,^cli,${name},`, 'cli'], work)
+  // GNU tar renames with --transform, macOS's bsdtar with -s.
+  const rename = platform === 'darwin' ? ['-s', `,^cli,${name},`] : ['--transform', `s,^cli,${name},`]
+  run('tar', ['-czf', join(outDir, `${name}.tar.gz`), '-C', work, ...rename, 'cli'], work)
 
   // The desktop build embeds this same tree, so both surfaces ship one build.
   const embedded = join(root, 'apps/desktop/resources/cli')
