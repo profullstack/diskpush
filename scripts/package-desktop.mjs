@@ -90,6 +90,9 @@ const packagedCli = mac
 const packagedCliDatabase = join(packagedCli, 'node_modules/@diskpush/database/package.json')
 if (!existsSync(packagedCliDatabase)) {
   console.error('electron-builder omitted the CLI runtime dependencies from resources/cli.')
+  for (const dir of [join(stagedCli, 'node_modules/@diskpush'), packagedCli, join(packagedCli, 'node_modules'), join(packagedCli, 'node_modules/@diskpush')]) {
+    try { execFileSync('ls', ['-la', dir], { stdio: 'inherit' }) } catch {}
+  }
   process.exit(1)
 }
 console.log('checking the packaged CLI starts...')
