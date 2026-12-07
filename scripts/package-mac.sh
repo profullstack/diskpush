@@ -19,8 +19,8 @@ case "$ARCH" in
   x64)   DIR=release/mac ;;
   *) echo "bad arch: $ARCH" >&2; exit 64 ;;
 esac
-APP="$DIR/DiskPush.app"
-[ -d "$APP" ] || { echo "missing $APP" >&2; ls release >&2; exit 1; }
+APP=$(ls -d "$DIR"/*.app 2>/dev/null | head -n 1)
+[ -n "$APP" ] && [ -d "$APP" ] || { echo "no .app in $DIR" >&2; ls release "$DIR" >&2; exit 1; }
 
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
@@ -33,5 +33,7 @@ ELECTRON_RUN_AS_NODE=1 "$APP/Contents/MacOS/$BIN" "$APP/Contents/Resources/cli/d
 
 ZIP="release/DiskPush-$VERSION-mac-$ARCH.zip"
 rm -f "$ZIP"
+# install.sh unzips into ~/Applications and expects DiskPush.app at the top.
+[ "$(basename "$APP")" = DiskPush.app ] || { echo "expected DiskPush.app, got $APP" >&2; exit 1; }
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
 echo "$ZIP"
