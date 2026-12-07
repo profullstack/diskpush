@@ -15,6 +15,8 @@ export type ReleaseInfo = {
     linuxAppImage: string | null
     linuxDeb: string | null
     macDmg: string | null
+    macArm64Zip: string | null
+    macX64Zip: string | null
     windowsExe: string | null
   }
 }
@@ -75,6 +77,8 @@ async function bundledRelease(): Promise<ReleaseInfo | null> {
   const base = `https://github.com/profullstack/diskpush/releases/download/${tag}`
   const appImageUrl = `${base}/DiskPush-${version}-linux-x86_64.AppImage`
   const debUrl = `${base}/DiskPush-${version}-linux-amd64.deb`
+  const macArm64Url = `${base}/DiskPush-${version}-mac-arm64.zip`
+  const macX64Url = `${base}/DiskPush-${version}-mac-x64.zip`
 
   const head = async (url: string) => {
     try {
@@ -85,7 +89,12 @@ async function bundledRelease(): Promise<ReleaseInfo | null> {
     }
   }
 
-  const [appImage, deb] = await Promise.all([head(appImageUrl), head(debUrl)])
+  const [appImage, deb, macArm64, macX64] = await Promise.all([
+    head(appImageUrl),
+    head(debUrl),
+    head(macArm64Url),
+    head(macX64Url),
+  ])
   if (!appImage) return null
 
   const lastModified = appImage.headers.get('last-modified')
@@ -101,10 +110,19 @@ async function bundledRelease(): Promise<ReleaseInfo | null> {
       linuxAppImage: appImageUrl,
       linuxDeb: deb ? debUrl : null,
       macDmg: null,
+      macArm64Zip: macArm64 ? macArm64Url : null,
+      macX64Zip: macX64 ? macX64Url : null,
       windowsExe: null,
     },
   }
 }
+
+/**
+ * Only a tag that is a version is a release. A workflow run once published a
+ * release named after a branch, GitHub made it "latest", and everything that
+ * trusted "latest" pointed at assets that did not exist.
+ */
+const VERSION_TAG = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
 export async function latestRelease(): Promise<ReleaseInfo | null> {
   try {
@@ -123,6 +141,11 @@ export async function latestRelease(): Promise<ReleaseInfo | null> {
 
     const release = (await response.json()) as GithubRelease
     if (release.draft) return lastKnownGood
+    if (!VERSION_TAG.test(release.tag_name)) {
+      if (lastKnownGood) return lastKnownGood
+      lastKnownGood = await bundledRelease()
+      return lastKnownGood
+    }
 
     const info: ReleaseInfo = {
       version: release.tag_name.replace(/^v/, ''),
@@ -132,6 +155,8 @@ export async function latestRelease(): Promise<ReleaseInfo | null> {
         linuxAppImage: pick(release.assets, /\.AppImage$/i),
         linuxDeb: pick(release.assets, /\.deb$/i),
         macDmg: pick(release.assets, /\.dmg$/i),
+        macArm64Zip: pick(release.assets, /-mac-arm64\.zip$/i),
+        macX64Zip: pick(release.assets, /-mac-x64\.zip$/i),
         windowsExe: pick(release.assets, /\.(exe|msi)$/i),
       },
     }

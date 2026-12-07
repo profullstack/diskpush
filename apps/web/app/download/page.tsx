@@ -90,11 +90,15 @@ export default async function DownloadPage() {
         <div className="mt-4 grid gap-px overflow-hidden rounded-xl border border-line bg-line sm:grid-cols-2">
           <Asset name="Linux AppImage" note="x86_64, no install required" href={release?.assets.linuxAppImage ?? null} />
           <Asset name="Debian / Ubuntu (.deb)" note="amd64" href={release?.assets.linuxDeb ?? null} />
-          <Asset name="macOS (.dmg)" note="Apple silicon and Intel" href={release?.assets.macDmg ?? null} />
+          <Asset name="macOS, Apple silicon (.zip)" note="arm64; or use install.sh" href={release?.assets.macArm64Zip ?? null} />
+          <Asset name="macOS, Intel (.zip)" note="x64; or use install.sh" href={release?.assets.macX64Zip ?? null} />
           <Asset name="Windows" note="Planned; needs WSL2 rsync" href={release?.assets.windowsExe ?? null} />
         </div>
         <p className="mt-3 text-xs text-muted">
-          Linux is the reference platform. Checksums are published alongside each release.
+          Linux is the reference platform. The macOS app is not notarized: install it with
+          install.sh, or after unzipping a download run{' '}
+          <code>xattr -dr com.apple.quarantine DiskPush.app</code>. Checksums are published
+          alongside each release.
         </p>
       </section>
 

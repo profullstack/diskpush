@@ -11,7 +11,7 @@ export async function GET() {
   const release = await latestRelease()
   if (!release) {
     return NextResponse.json(
-      { version: null, publishedAt: null, assets: { linuxAppImage: null, linuxDeb: null, macDmg: null, windowsExe: null } },
+      { version: null, publishedAt: null, assets: { linuxAppImage: null, linuxDeb: null, macDmg: null, macArm64Zip: null, macX64Zip: null, windowsExe: null } },
       { headers: { 'Cache-Control': 'public, s-maxage=600' } },
     )
   }
