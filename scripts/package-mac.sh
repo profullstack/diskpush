@@ -19,8 +19,17 @@ case "$ARCH" in
   x64)   DIR=release/mac ;;
   *) echo "bad arch: $ARCH" >&2; exit 64 ;;
 esac
-APP="$DIR/DiskPush.app"
-[ -d "$APP" ] || { echo "missing $APP" >&2; ls release >&2; exit 1; }
+APP=$(ls -d "$DIR"/*.app 2>/dev/null | head -n 1)
+[ -n "$APP" ] && [ -d "$APP" ] || { echo "no .app in $DIR" >&2; ls release "$DIR" >&2; exit 1; }
+
+# electron-builder names the bundle after executableName (diskpush-desktop.app).
+# install.sh unzips into ~/Applications and expects DiskPush.app; the binary
+# inside stays Contents/MacOS/diskpush-desktop, which its CLI shim runs.
+if [ "$(basename "$APP")" != DiskPush.app ]; then
+  rm -rf "$DIR/DiskPush.app"
+  mv "$APP" "$DIR/DiskPush.app"
+  APP="$DIR/DiskPush.app"
+fi
 
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
