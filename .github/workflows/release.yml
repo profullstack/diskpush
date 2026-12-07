@@ -3,6 +3,14 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Backfill macOS builds onto a release that already exists, e.g.
+  # `gh workflow run release.yml --ref <branch> -f tag=v0.18.0`. Only the
+  # macOS job runs, built from <branch>, whose version must equal the tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to add the macOS builds to
+        required: true
 
 permissions:
   contents: write
@@ -57,3 +65,62 @@ jobs:
             release/DiskPush-*-linux-amd64.deb \
             release/diskpush-cli-*-linux-x64.tar.gz \
             release/SHA256SUMS
+
+  # install.sh fetches DiskPush-<v>-mac-<arch>.zip on every Mac. Each arch is
+  # built on its own runner because @libsql and ffmpeg-static install native
+  # binaries for the host only.
+  mac:
+    needs: linux
+    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      # The tag on push; on a dispatch, the ref it was dispatched from, so a
+      # packaging fix can be built and attached to a release cut before it.
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: The tag matches the version being built
+        run: |
+          v=$(node -p "require('./apps/cli/package.json').version")
+          [ "v$v" = "$TAG" ] || { echo "tag $TAG but apps/cli is $v"; exit 1; }
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - name: Build the CLI bundle
+        run: node scripts/package-cli.mjs
+
+      - name: Build the desktop app
+        run: node scripts/package-desktop.mjs
+
+      - name: Sign, smoke-test and zip
+        run: scripts/package-mac.sh "${TAG#v}" "${{ matrix.arch }}"
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: release
+        run: |
+          shasum -a 256 DiskPush-*-mac-${{ matrix.arch }}.zip diskpush-cli-*-darwin-${{ matrix.arch }}.tar.gz \
+            > SHA256SUMS-darwin-${{ matrix.arch }}
+          cat SHA256SUMS-darwin-${{ matrix.arch }}
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            DiskPush-*-mac-${{ matrix.arch }}.zip \
+            diskpush-cli-*-darwin-${{ matrix.arch }}.tar.gz \
+            SHA256SUMS-darwin-${{ matrix.arch }}

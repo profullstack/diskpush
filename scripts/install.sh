@@ -106,11 +106,23 @@ METHOD=cli-tarball
 
 # --- the desktop app ----------------------------------------------------------
 
+# A release can lack a desktop build for this platform (macOS builds were
+# added in 0.18.0). That is a reason to install the CLI alone, not to install
+# nothing: the CLI bundle is the part people asked for on the command line.
+if [ "$WANT_DESKTOP" = yes ]; then
+  if [ "$OS" = linux ]; then DESKTOP_ASSET="DiskPush-$VERSION-linux-$ARCH.tar.gz"
+  else DESKTOP_ASSET="DiskPush-$VERSION-mac-$ARCH.zip"; fi
+  say "Downloading the desktop app..."
+  if ! download "$BASE/$DESKTOP_ASSET" "$WORK/desktop.pkg"; then
+    say "  no desktop app in this release for $OS-$ARCH; installing the CLI only."
+    say ""
+    WANT_DESKTOP=no
+  fi
+fi
+
 if [ "$WANT_DESKTOP" = yes ]; then
   if [ "$OS" = linux ]; then
-    ASSET="DiskPush-$VERSION-linux-$ARCH.tar.gz"
-    say "Downloading the desktop app..."
-    download "$BASE/$ASSET" "$WORK/app.tar.gz" || fail "could not download $BASE/$ASSET"
+    mv "$WORK/desktop.pkg" "$WORK/app.tar.gz"
 
     rm -rf "$SHARE/app"
     mkdir -p "$SHARE/app"
@@ -198,15 +210,16 @@ DESKTOP
 $PREFIX/share/applications/diskpush.desktop"
 
   else
-    ASSET="DiskPush-$VERSION-mac-$ARCH.zip"
-    say "Downloading the desktop app..."
-    download "$BASE/$ASSET" "$WORK/app.zip" || fail "could not download $BASE/$ASSET"
+    mv "$WORK/desktop.pkg" "$WORK/app.zip"
     command -v unzip >/dev/null 2>&1 || fail "unzip is required to install the macOS app."
 
     APPS="$HOME/Applications"
     mkdir -p "$APPS"
     rm -rf "$APPS/DiskPush.app"
     unzip -q "$WORK/app.zip" -d "$APPS"
+    # curl does not quarantine, but a browser-downloaded installer might have
+    # left the flag on an earlier copy. Ad-hoc signed: Gatekeeper would refuse.
+    xattr -dr com.apple.quarantine "$APPS/DiskPush.app" 2>/dev/null || true
     METHOD=macos-app
     PATHS="$PATHS
 $APPS/DiskPush.app"
@@ -294,7 +307,9 @@ chmod 0755 "$SHARE/uninstall.sh"
 
 say ""
 say "Installed DiskPush $VERSION"
-[ "$WANT_DESKTOP" = yes ] && say "  desktop app and CLI" || say "  CLI only (no desktop session detected)"
+if [ "$WANT_DESKTOP" = yes ]; then say "  desktop app and CLI"
+elif [ -n "${DESKTOP_ASSET:-}" ]; then say "  CLI only (no desktop build for $OS-$ARCH in $VERSION)"
+else say "  CLI only (no desktop session detected)"; fi
 
 # rsync is the engine. Saying so now beats a confusing failure on first use.
 if ! command -v rsync >/dev/null 2>&1; then
