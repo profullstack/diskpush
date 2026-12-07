@@ -11,7 +11,7 @@
  * Run scripts/package-cli.mjs first: it produces the CLI copy this embeds.
  */
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -83,14 +83,19 @@ run(
   { TMPDIR: buildTmp, ...(mac ? { CSC_IDENTITY_AUTO_DISCOVERY: 'false' } : {}) },
 )
 
-const macDir = process.arch === 'arm64' ? 'mac-arm64' : 'mac'
+const macDir = join(outDir, process.arch === 'arm64' ? 'mac-arm64' : 'mac')
+const macApp = mac ? readdirSync(macDir).find((name) => name.endsWith('.app')) : null
+if (mac && !macApp) {
+  console.error(`no .app in ${macDir}: ${readdirSync(macDir).join(', ')}`)
+  process.exit(1)
+}
 const packagedCli = mac
-  ? join(outDir, macDir, 'DiskPush.app/Contents/Resources/cli')
+  ? join(macDir, macApp, 'Contents/Resources/cli')
   : join(outDir, 'linux-unpacked/resources/cli')
 const packagedCliDatabase = join(packagedCli, 'node_modules/@diskpush/database/package.json')
 if (!existsSync(packagedCliDatabase)) {
   console.error('electron-builder omitted the CLI runtime dependencies from resources/cli.')
-  for (const dir of [join(stagedCli, 'node_modules/@diskpush'), packagedCli, join(packagedCli, 'node_modules'), join(packagedCli, 'node_modules/@diskpush')]) {
+  for (const dir of [join(stagedCli, 'node_modules/@diskpush'), join(packagedCli, '..'), packagedCli, join(packagedCli, 'node_modules'), join(packagedCli, 'node_modules/@diskpush')]) {
     try { execFileSync('ls', ['-la', dir], { stdio: 'inherit' }) } catch {}
   }
   process.exit(1)
