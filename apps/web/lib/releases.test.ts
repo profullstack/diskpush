@@ -17,6 +17,8 @@ const release = (tag: string) => ({
   assets: [
     { name: `DiskPush-${tag.slice(1)}-linux-x86_64.AppImage`, browser_download_url: 'https://example.test/a' },
     { name: `DiskPush-${tag.slice(1)}-linux-amd64.deb`, browser_download_url: 'https://example.test/d' },
+    { name: `DiskPush-${tag.slice(1)}-mac-arm64.zip`, browser_download_url: 'https://example.test/ma' },
+    { name: `DiskPush-${tag.slice(1)}-mac-x64.zip`, browser_download_url: 'https://example.test/mx' },
   ],
 })
 
@@ -46,6 +48,8 @@ describe('latestRelease', () => {
     expect(info?.version).toBe('0.1.9')
     expect(info?.assets.linuxAppImage).toBe('https://example.test/a')
     expect(info?.assets.linuxDeb).toBe('https://example.test/d')
+    expect(info?.assets.macArm64Zip).toBe('https://example.test/ma')
+    expect(info?.assets.macX64Zip).toBe('https://example.test/mx')
     // Nothing in this release matches those, and a wrong URL is worse than none.
     expect(info?.assets.macDmg).toBeNull()
     expect(info?.assets.windowsExe).toBeNull()
@@ -88,10 +92,24 @@ describe('latestRelease', () => {
         linuxAppImage: `https://github.com/profullstack/diskpush/releases/download/v${webPackage.version}/DiskPush-${webPackage.version}-linux-x86_64.AppImage`,
         linuxDeb: `https://github.com/profullstack/diskpush/releases/download/v${webPackage.version}/DiskPush-${webPackage.version}-linux-amd64.deb`,
         macDmg: null,
+        macArm64Zip: `https://github.com/profullstack/diskpush/releases/download/v${webPackage.version}/DiskPush-${webPackage.version}-mac-arm64.zip`,
+        macX64Zip: `https://github.com/profullstack/diskpush/releases/download/v${webPackage.version}/DiskPush-${webPackage.version}-mac-x64.zip`,
         windowsExe: null,
       },
     })
-    expect(fetcher).toHaveBeenCalledTimes(3)
+    expect(fetcher).toHaveBeenCalledTimes(5)
+  })
+
+  it('ignores a "latest" release whose tag is not a version', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(ok(release('v0.1.9')))
+      .mockResolvedValue(ok(release('worktree-mac-release')))
+    vi.stubGlobal('fetch', fetcher)
+    const { latestRelease } = await load()
+
+    expect((await latestRelease())?.version).toBe('0.1.9')
+    expect((await latestRelease())?.version).toBe('0.1.9')
   })
 
   it('survives the fetch throwing outright, not just answering badly', async () => {

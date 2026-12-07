@@ -86,6 +86,13 @@ if [ -z "$VERSION" ]; then
   [ -n "$VERSION" ] || fail "could not determine the latest version. Pass --version, or see $SITE/download"
 fi
 
+# A release named after a branch once became "latest" and sent every install
+# to assets that did not exist. Only a version is a release.
+case "$VERSION" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) fail "release \"$VERSION\" is not a version. Pass --version X.Y.Z, or see $SITE/download" ;;
+esac
+
 BASE="https://github.com/$REPO/releases/download/v$VERSION"
 SHARE="$PREFIX/share/diskpush"
 BIN="$PREFIX/bin"
