@@ -675,6 +675,13 @@ export function buildReport(raw: Raw, options: BuildOptions): Report {
   for (const i of items) {
     const place = i.path ?? (i.id.startsWith('docker:') || i.id.startsWith('volume:') ? raw.dockerRoot : null)
     i.volume = mountOf(place, raw.volumes, raw.mounts)
+    // Docker's data root on an attached volume is off limits for anything that is not plainly a
+    // cache: an unused image can be the only copy of something built on this machine (an app
+    // image, a rollback tag). The build cache is still pruned.
+    if (i.id === 'docker:images' && i.volume && raw.volumes.some((v) => v.mount === i.volume)) {
+      i.eligible = false
+      i.why = `Kept: Docker keeps its data on the attached volume ${i.volume}. An unused image can be the only copy of something built on this machine (an app image, a rollback tag), so on a volume unused images are reported, never pruned automatically.`
+    }
   }
 
   const order = (a: Item, b: Item) => b.score - a.score || b.bytes - a.bytes
