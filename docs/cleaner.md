@@ -123,6 +123,9 @@ at scan time and again at the moment of deleting:
   `archives`; `sites`, `www`, `public_html`; `torrents`, `seed*`, `downloads`,
   `incoming` and media folders; `.config*` trees; `lost+found`. The report lists
   which top-level directories of each volume are off limits and why;
+- when Docker's own data root is on a volume, the build cache is still pruned
+  (it is a cache) but unused images are only reported: one can be the only copy
+  of something built on that machine (an app image, a rollback tag);
 - nothing another user owns (unless you are root), and nothing in a git checkout
   git cannot read from this account;
 - build output only when git ignores it, every directory of the project can be

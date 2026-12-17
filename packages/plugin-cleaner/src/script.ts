@@ -301,6 +301,8 @@ cache_busy() { have pgrep && pgrep -x "$(cache_tool "$1")" >/dev/null 2>&1; }
  *     archives, backups, deployed sites, torrent/seed/download and media
  *     directories, .config trees;
  *   - never something another user owns, or in a git checkout git cannot read;
+ *   - unused Docker images are not pruned when Docker's data root is on a volume
+ *     (the build cache still is: it is a cache);
  *   - build output only when git ignores it, the whole project can be read, the
  *     checkout itself was not used in the idle period (its git index or HEAD did
  *     not change: a commit, a checkout, a stage), and the build output ITSELF
@@ -834,6 +836,9 @@ do_docker() {
   id=$1; w=$2
   [ -n "$DOCKER" ] || { result "$id" skipped 0 0 "docker is not reachable$( [ -n "\${DOCKER_DENIED:-}" ] && echo ' (permission denied)')"; return 0; }
   r=$(tmo 15 $DOCKER info --format '{{.DockerRootDir}}' 2>/dev/null); [ -d "$r" ] || r=/
+  # A Docker data root on an attached volume: the build cache is a cache and goes, but an
+  # unused image may be the only copy of something built here, so images stay.
+  if [ "$w" = images ] && vol=$(vol_of "$r"); then result "$id" skipped 0 0 "Docker keeps its data on the attached volume $vol: unused images there are reported, not pruned"; return 0; fi
   b=$(avail_kb "$r")
   case "$w" in
     buildcache) step "pruning the docker build cache"; tmo 1800 $DOCKER builder prune -f >/dev/null 2>&1 ;;

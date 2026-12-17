@@ -585,6 +585,28 @@ describe('attached volumes', () => {
     expect(existsSync(v.p('src', 'rusty', 'target', 'blob.bin'))).toBe(true)
   })
 
+  it('prunes the build cache but not unused images when docker keeps its data on a volume', async () => {
+    const v = volume(f)
+    // Docker's data root is the volume's docker directory.
+    shim(f.shims, 'docker', `echo "docker $*" >> '${f.calls}'
+case "$1" in
+  info) [ "$2" = --format ] && echo '${v.p('docker')}'; exit 0 ;;
+  system) echo '{"Images":[{"Containers":"0","CreatedAt":"2020-01-01 00:00:00 +0000 UTC","Size":"3GB","UniqueSize":"2GB"}],"Containers":[],"Volumes":[],"BuildCache":[{"InUse":"false","Size":"5GB"}]}' ;;
+  *) exit 0 ;;
+esac`)
+    const report = await scanTarget(f.ctx, 'local', v.options)
+    const images = report.items.find((i) => i.id === 'docker:images')!
+    expect(images).toMatchObject({ volume: v.vol, eligible: false })
+    expect(images.why).toMatch(/attached volume .* never pruned automatically/)
+    expect(report.items.find((i) => i.id === 'docker:buildcache')).toMatchObject({ volume: v.vol, eligible: true })
+    expect(report.plan.ids).not.toContain('docker:images')
+    const result = await applyClean(f.ctx, report, { apply: true, only: ['docker'], lockDir: f.lock, mountsFile: f.mounts })
+    expect(result.results.map((r) => r.id)).toEqual(['docker:buildcache'])
+    const calls = readFileSync(f.calls, 'utf8')
+    expect(calls).toContain('docker builder prune -f')
+    expect(calls).not.toContain('image prune')
+  })
+
   it('says which filesystem a path is on', () => {
     const volumes = [{ mount: '/mnt/vdb' }, { mount: '/mnt/vdb/inner' }]
     expect(mountOf('/mnt/vdb/src/x/target', volumes, ['/', '/mnt/vdb'])).toBe('/mnt/vdb')
