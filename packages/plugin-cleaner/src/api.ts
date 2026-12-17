@@ -160,6 +160,10 @@ export type CleanOptions = {
   minFreeGb?: number
   /** Persist and compare a snapshot for growth (default true for a full scan). */
   snapshot?: boolean
+  /** False: leave attached volumes alone (the usual places only). Default: the saved setting, else true. */
+  volumes?: boolean
+  /** Tests only. */
+  mountsFile?: string
   runner?: Runner
 }
 
@@ -193,6 +197,8 @@ export async function resolveOptions(ctx: Pick<BaseContext, 'settings'>, options
     journalCap: options.journalCap ?? (await s.get('journalCap', DEFAULT_SCRIPT_OPTIONS.journalCap)),
     imageAge: options.imageAge ?? (await s.get('imageAge', DEFAULT_SCRIPT_OPTIONS.imageAge)),
     useSudo: options.useSudo ?? (await s.get('useSudo', false)),
+    volumes: options.volumes ?? (await s.get('volumes', true)) !== false,
+    mountsFile: options.mountsFile ?? DEFAULT_SCRIPT_OPTIONS.mountsFile,
     phases: [...new Set(phases)],
     minFreeBytes: Math.max(0, (options.minFreeGb ?? 0) * 1024 ** 3),
   }
@@ -246,11 +252,24 @@ export async function scanTarget(ctx: BaseContext, target: string, options: Clea
 
 export type ItemResult = {
   id: string
+  /** The mount point of the filesystem the item was on (see Item.volume). */
+  volume: string | null
   status: 'ok' | 'skipped' | 'failed' | 'not-needed'
   freedBytes: number
   /** False: free space did not visibly change, so freedBytes is the scan's estimate. */
   measured: boolean
   message: string
+}
+
+export type VolumeResult = {
+  mount: string
+  /** True for an attached volume, false for the root or home filesystem. */
+  attached: boolean
+  beforeAvailBytes: number | null
+  afterAvailBytes: number | null
+  freedBytes: number
+  /** Steps that ran on it and freed something. */
+  items: number
 }
 
 export type ApplyResult = {
@@ -261,6 +280,12 @@ export type ApplyResult = {
   stopped: boolean
   results: ItemResult[]
   freedBytes: number
+  /**
+   * Per filesystem: the root filesystem, the home filesystem and every attached volume, plus
+   * any other one an item was on. Free space before the first step and after the last (null
+   * when it was not measured), and what the steps on it freed.
+   */
+  volumes: VolumeResult[]
   /** In a dry run: what would be removed. */
   wouldRemove: { id: string; title: string; bytes: number }[]
 }
@@ -272,9 +297,13 @@ export type ApplyChoice = {
   ids?: string[]
   minFreeGb?: number
   useSudo?: boolean
+  /** False: skip every item on an attached volume at apply time too. */
+  volumes?: boolean
   runner?: Runner
   /** Tests only. */
   lockDir?: string
+  /** Tests only. */
+  mountsFile?: string
 }
 
 /**
@@ -286,7 +315,7 @@ export async function applyClean(ctx: BaseContext, report: Report, choice: Apply
   const only = typeof choice.only === 'string' ? parseCategories(choice.only) : (choice.only ?? [])
   const chosen = selectSteps(report, { only, ids: choice.ids ?? [] })
   const wouldRemove = chosen.map((i) => ({ id: i.id, title: i.title, bytes: i.bytes }))
-  const base: ApplyResult = { target: report.target, dryRun: !choice.apply, locked: false, stopped: false, results: [], freedBytes: 0, wouldRemove }
+  const base: ApplyResult = { target: report.target, dryRun: !choice.apply, locked: false, stopped: false, results: [], freedBytes: 0, volumes: [], wouldRemove }
   if (choice.minFreeGb && choice.minFreeGb > 0) {
     const fs = report.filesystems.find((f) => f.mount === report.homeMount) ?? report.filesystems.find((f) => f.mount === '/')
     if (fs && fs.availBytes >= choice.minFreeGb * 1024 ** 3) return { ...base, stopped: true, wouldRemove: [] }
@@ -300,6 +329,8 @@ export async function applyClean(ctx: BaseContext, report: Report, choice: Apply
     imageAge: report.scan.imageAge,
     journalCap: report.scan.journalCap,
     partialHours: report.scan.partialHours,
+    ...(choice.volumes !== undefined ? { volumes: choice.volumes } : {}),
+    ...(choice.mountsFile ? { mountsFile: choice.mountsFile } : {}),
     ...(choice.useSudo !== undefined ? { useSudo: choice.useSudo } : {}),
   })
   const minFreeKb = Math.max(0, Math.round((choice.minFreeGb ?? 0) * 1024 * 1024))
@@ -322,12 +353,20 @@ export async function applyClean(ctx: BaseContext, report: Report, choice: Apply
   })
   const results: ItemResult[] = []
   const estimates = new Map(chosen.map((i) => [i.id, i.bytes]))
+  const where = new Map(chosen.map((i) => [i.id, i.volume]))
+  const space = new Map<string, { before: number | null; after: number | null }>()
   let locked = false
   let stopped = false
   for (const line of result.stdout.split('\n')) {
     const f = line.split('\t')
     if (f[0] === 'LOCKED') locked = true
     if (f[0] === 'STOPPED') stopped = true
+    if (f[0] === 'SPACE' && f[2] && (f[1] === 'before' || f[1] === 'after')) {
+      const entry = space.get(f[2]) ?? { before: null, after: null }
+      const kb = Number(f[3])
+      if (f[3] !== '' && Number.isFinite(kb)) entry[f[1]] = kb * 1024
+      space.set(f[2], entry)
+    }
     if (f[0] === 'RESULT' && f[1]) {
       const before = Number(f[3]) || 0
       const after = Number(f[4]) || 0
@@ -336,18 +375,33 @@ export async function applyClean(ctx: BaseContext, report: Report, choice: Apply
       // than the noise, or other writers at the same time), the scan's estimate stands in.
       const measured = Math.max(0, after - before) * 1024
       const estimate = Math.max(0, estimates.get(f[1]) ?? 0)
-      results.push({ id: f[1], status, freedBytes: status === 'ok' ? measured || estimate : measured, measured: measured > 0 || status !== 'ok', message: f.slice(5).join('\t') })
+      results.push({ id: f[1], volume: where.get(f[1]) ?? null, status, freedBytes: status === 'ok' ? measured || estimate : measured, measured: measured > 0 || status !== 'ok', message: f.slice(5).join('\t') })
     }
   }
   const reported = new Set(results.map((r) => r.id))
   for (const step of steps) {
     if (!reported.has(step.id)) {
-      results.push({ id: step.id, status: stopped ? 'not-needed' : 'skipped', freedBytes: 0, measured: true, message: stopped ? 'enough space was free already' : locked ? 'another clean is running' : 'did not run' })
+      results.push({ id: step.id, volume: where.get(step.id) ?? null, status: stopped ? 'not-needed' : 'skipped', freedBytes: 0, measured: true, message: stopped ? 'enough space was free already' : locked ? 'another clean is running' : 'did not run' })
     }
   }
   if (!locked && result.code !== 0 && results.every((r) => r.status !== 'ok')) {
     const why = result.stderr.trim().slice(0, 500)
     if (why && !results.length) throw new Error(`The clean on ${report.target} failed: ${why}`)
   }
-  return { ...base, locked, stopped, results, freedBytes: results.reduce((sum, r) => sum + r.freedBytes, 0) }
+  const attached = new Set(report.attachedVolumes.map((v) => v.mount))
+  const mounts = [...new Set([...space.keys(), ...results.map((r) => r.volume).filter((m): m is string => m !== null)])]
+  const volumes: VolumeResult[] = mounts
+    .map((mount) => {
+      const on = results.filter((r) => r.volume === mount)
+      return {
+        mount,
+        attached: attached.has(mount),
+        beforeAvailBytes: space.get(mount)?.before ?? null,
+        afterAvailBytes: space.get(mount)?.after ?? null,
+        freedBytes: on.reduce((sum, r) => sum + r.freedBytes, 0),
+        items: on.filter((r) => r.freedBytes > 0).length,
+      }
+    })
+    .sort((a, b) => Number(a.attached) - Number(b.attached) || a.mount.localeCompare(b.mount))
+  return { ...base, locked, stopped, results, freedBytes: results.reduce((sum, r) => sum + r.freedBytes, 0), volumes }
 }

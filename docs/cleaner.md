@@ -25,6 +25,7 @@ diskpush clean web-1 --only docker,caches --apply
 diskpush clean --min-free-gb 20 --apply     # do nothing while 20 GB are free; stop once they are
 diskpush clean cron --min-free-gb 20        # a crontab line for that, every 15 minutes
 diskpush clean report --json                # the whole report, for scripts
+diskpush clean --no-volumes                 # the system disk only, no attached volumes
 ```
 
 `clean` is short for `cleaner`; `diskpush clean [TARGET]` with no command is
@@ -90,6 +91,58 @@ A `node_modules` in a folder that is not a project is not even listed.
 A partial file goes only when nothing has written to it for 24 hours and no
 process has it open. A cache goes only while its tool is not running. A
 rotated log is compressed only when no process has it open.
+
+## Attached volumes
+
+The cleaner also works on every **attached volume**: an extra disk mounted next
+to the root filesystem (a block volume at `/mnt/data`, a second drive, a USB
+disk). A volume is a real filesystem on a `/dev` block device other than the
+root filesystem's device, not a system mount (`/boot`, `/run`, `/snap/...`), of
+10 GiB or more; the same device mounted twice counts once, at its shortest mount
+point. It is the same definition the W3BS fleet agent reports, so
+[w3bs.org/fleet](https://w3bs.org/fleet) and the cleaner mean the same disks. A
+volume that is listed but not mounted is skipped, without an error.
+
+Nothing new is removed there: the same classes (idle build output, stale
+partial files; a cache or Docker data root that already lives on a volume is
+handled by its own tool as before), the same guards, and these on top, checked
+at scan time and again at the moment of deleting:
+
+- the search never leaves the volume (`find -xdev`), never follows a symbolic
+  link, and an item whose folder turns out to be reached through a link, or to
+  be on another filesystem, is skipped;
+- **off limits, whatever it looks like** (never listed, never removed): anything
+  under a directory with `c0mpute` in its name at the top of a volume, or
+  anywhere below unless it is a git checkout (source, not a node's data), and
+  any directory that holds `shards` beside `hosting`, `seeding`, `swarm` or
+  `apps`; Docker and containerd data roots (`docker`, `containerd`, `overlay2`,
+  or a folder holding `overlay2` and `image`, or the root `docker info`
+  reports); database data (`postgresql`, `pgdata`, `mysql`, `mongodb`, `redis`
+  and the like, or a folder holding `PG_VERSION`, `ibdata1`, `dump.rdb`,
+  `WiredTiger`); `pitbot*` archives; `backups`, `dumps`, `snapshots`,
+  `archives`; `sites`, `www`, `public_html`; `torrents`, `seed*`, `downloads`,
+  `incoming` and media folders; `.config*` trees; `lost+found`. The report lists
+  which top-level directories of each volume are off limits and why;
+- nothing another user owns (unless you are root), and nothing in a git checkout
+  git cannot read from this account;
+- build output only when git ignores it, every directory of the project can be
+  read, the checkout was not used in the idle period (its git index or HEAD did
+  not change: no stage, commit or checkout; a fetch does not count), and the
+  build output **itself** has not been written to for the idle period. On a shared volume builds are often driven from somewhere else (a
+  `CARGO_TARGET_DIR`, another session), so an idle source tree is not enough;
+- a partial file tracked by git is never a partial download.
+
+`$HOME` keeps the usual rules even when home lives on a volume. A cargo target
+directory that is not called `target`, a toolchain, a package store at a path
+the cleaner does not ask its tool for: none of these is recognised on a volume,
+so none is touched.
+
+Every item says which filesystem it is on (`volume` in `--json`, `[on /mnt/data]`
+in the text report), and an apply reports per filesystem: what was freed on the
+root filesystem and on each attached volume, and the free space of each before
+and after. `--no-volumes` (or the *Clean attached volumes* setting) leaves
+volumes alone. `--roots` searches only the folders given, with the volume rules
+for any of them that is on a volume.
 
 Apply also never runs twice at once: a lock (in `$XDG_RUNTIME_DIR`, a tmpfs,
 so it can be taken on a full disk) makes a second run on the same machine

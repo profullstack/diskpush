@@ -16,6 +16,7 @@ const item = (id: string, over: Partial<CleanerItem> = {}): CleanerItem => ({
   risk: 2,
   score: 500,
   step: null,
+  volume: null,
   ...over,
 })
 

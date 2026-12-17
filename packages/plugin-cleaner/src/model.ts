@@ -14,7 +14,7 @@
  * Items are ranked by bytes freed per unit of risk; the plan is the eligible
  * items in that order. Pure: no I/O here, so it is tested on fixed text.
  */
-import { CACHE_IDS, type ApplyStep, type CacheId } from './script.js'
+import { CACHE_IDS, VOLUME_LARGE_BYTES, type ApplyStep, type CacheId } from './script.js'
 
 export type Safety = 'safe' | 'safe-if-idle' | 'human'
 export const CLEAN_CATEGORIES = ['caches', 'docker', 'logs', 'build', 'partials'] as const
@@ -43,6 +43,26 @@ export type Item = {
   /** bytes / risk: the ranking. */
   score: number
   step: ApplyStep | null
+  /**
+   * The mount point of the filesystem the item is on: an attached volume's (see
+   * Report.attachedVolumes) or the root filesystem's. Null when it has no place on disk.
+   */
+  volume: string | null
+}
+
+/**
+ * An extra disk mounted next to the root filesystem (the W3BS fleet agent's definition; see
+ * script.ts). `large` at 100 GiB. `kept`: its top-level directories that are off limits
+ * whatever they hold, so nothing under them is ever listed or removed.
+ */
+export type AttachedVolume = {
+  mount: string
+  device: string
+  fs: string
+  sizeBytes: number
+  availBytes: number
+  large: boolean
+  kept: { path: string; reason: string }[]
 }
 
 export type Filesystem = { device: string; mount: string; sizeBytes: number; usedBytes: number; availBytes: number; usedPercent: number }
@@ -71,6 +91,7 @@ export type Report = {
   /** The scan's settings; an apply of this report re-checks with the same ones. */
   scan: { logDir: string; imageAge: string; journalCap: string; partialHours: number }
   filesystems: Filesystem[]
+  attachedVolumes: AttachedVolume[]
   topDirs: DirSize[]
   writers: Writer[]
   items: Item[]
@@ -212,6 +233,9 @@ type Raw = {
   builds: { path: string; root: string }[]
   kept: { path: string; root: string; reason: string }[]
   partials: { path: string; state: 'stale' | 'open' | 'recent' }[]
+  volumes: AttachedVolume[]
+  /** Every mount point df listed, noise included: where an item's filesystem is looked up. */
+  mounts: string[]
   warnings: string[]
   complete: boolean
 }
@@ -237,6 +261,8 @@ export function parseRecords(output: string, options: { imageAge?: string } = {}
     builds: [],
     kept: [],
     partials: [],
+    volumes: [],
+    mounts: [],
     warnings: [],
     complete: false,
   }
@@ -252,6 +278,7 @@ export function parseRecords(output: string, options: { imageAge?: string } = {}
         break
       case 'FS': {
         const [device = '', size, used, avail, mount = ''] = f.slice(1)
+        if (mount.startsWith('/') && !/^(tmpfs|devtmpfs|overlay|shm|proc|sysfs|nsfs)$/.test(device)) raw.mounts.push(mount)
         if (isNoiseFs(device, mount) || seenFs.has(device)) break
         seenFs.add(device)
         const sizeBytes = Number(size) * KIB
@@ -334,6 +361,18 @@ export function parseRecords(output: string, options: { imageAge?: string } = {}
       case 'PARTIAL':
         if (f[1] && (f[2] === 'stale' || f[2] === 'open' || f[2] === 'recent')) raw.partials.push({ path: f[1], state: f[2] })
         break
+      case 'VOLUME': {
+        const [device = '', mount = '', fs = '', total, avail] = f.slice(1)
+        const sizeBytes = Number(total) * KIB
+        if (!mount.startsWith('/') || !(sizeBytes > 0) || raw.volumes.some((v) => v.mount === mount)) break
+        raw.volumes.push({ mount, device, fs: fs === '-' ? '' : fs, sizeBytes, availBytes: Math.min(sizeBytes, Math.max(0, Number(avail) * KIB || 0)), large: sizeBytes >= VOLUME_LARGE_BYTES, kept: [] })
+        break
+      }
+      case 'VOLKEEP': {
+        const volume = raw.volumes.find((v) => v.mount === f[1])
+        if (volume && f[2]) volume.kept.push({ path: f[2], reason: f[3] ?? 'off limits' })
+        break
+      }
       case 'WARN':
         if (f[1]) raw.warnings.push(f[1])
         break
@@ -345,12 +384,25 @@ export function parseRecords(output: string, options: { imageAge?: string } = {}
   return raw
 }
 
-function item(partial: Omit<Item, 'score' | 'upTo' | 'suggested' | 'step'> & Partial<Pick<Item, 'upTo' | 'suggested' | 'step'>>): Item {
+/** `path` is `dir` or inside it. */
+function under(path: string, dir: string): boolean {
+  return path === dir || dir === '/' || path.startsWith(`${dir}/`)
+}
+
+/** The mount point holding `path`: the deepest attached volume, else the deepest other mount, else `/`. */
+export function mountOf(path: string | null, volumes: readonly { mount: string }[], mounts: readonly string[]): string | null {
+  if (!path || !path.startsWith('/')) return null
+  const deepest = (list: readonly string[]) => list.filter((m) => under(path, m)).sort((a, b) => b.length - a.length)[0]
+  return deepest(volumes.map((v) => v.mount)) ?? deepest(mounts) ?? '/'
+}
+
+function item(partial: Omit<Item, 'score' | 'upTo' | 'suggested' | 'step' | 'volume'> & Partial<Pick<Item, 'upTo' | 'suggested' | 'step'>>): Item {
   const bytes = partial.bytes
   return {
     upTo: false,
     suggested: null,
     step: null,
+    volume: null,
     ...partial,
     score: partial.safety === 'human' || bytes <= 0 ? 0 : bytes / partial.risk,
   }
@@ -619,6 +671,12 @@ export function buildReport(raw: Raw, options: BuildOptions): Report {
     keptMap.set(key, entry)
   }
 
+  // Where each item is. Docker's findings live in its data root, wherever that is mounted.
+  for (const i of items) {
+    const place = i.path ?? (i.id.startsWith('docker:') || i.id.startsWith('volume:') ? raw.dockerRoot : null)
+    i.volume = mountOf(place, raw.volumes, raw.mounts)
+  }
+
   const order = (a: Item, b: Item) => b.score - a.score || b.bytes - a.bytes
   items.sort((a, b) => (a.safety === 'human' ? 1 : 0) - (b.safety === 'human' ? 1 : 0) || order(a, b))
 
@@ -661,6 +719,7 @@ export function buildReport(raw: Raw, options: BuildOptions): Report {
     idleDays: options.idleDays,
     scan: { logDir: options.logDir ?? '/var/log', imageAge: options.imageAge, journalCap: options.journalCap, partialHours: options.partialHours },
     filesystems: raw.fs.sort((a, b) => b.usedPercent - a.usedPercent),
+    attachedVolumes: raw.volumes,
     topDirs: topDirs.slice(0, 25),
     writers: raw.writers,
     items,

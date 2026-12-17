@@ -33,7 +33,7 @@ export const MCP_TOOLS = [
   {
     name: 'clean_report',
     description:
-      'Read-only disk analysis of a target: filesystems and free space, the biggest directories, which processes are writing to disk right now, growth since the last report, and every finding classified as safe (regenerable), safe-if-idle, or needs-a-human, ranked by bytes freed per unit of risk, each with the reason it is or is not safe and a suggested command. Deletes nothing.',
+      'Read-only disk analysis of a target: filesystems and free space, the biggest directories, which processes are writing to disk right now, growth since the last report, and every finding classified as safe (regenerable), safe-if-idle, or needs-a-human, ranked by bytes freed per unit of risk, each with the reason it is or is not safe, the filesystem it is on (attached volumes are searched too) and a suggested command. Deletes nothing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -49,7 +49,7 @@ export const MCP_TOOLS = [
   {
     name: 'clean_apply',
     description:
-      'Free space on a target. Scans first, then removes ONLY eligible items in the safe classes (caches, docker build cache and old unused images, rotated logs, idle build output, stale partial files), re-checking every guard at the moment of deletion. Needs-a-human items (databases, backups, volumes, media, stopped containers) are never touched. Without apply: true it is a dry run that lists exactly what would be removed.',
+      'Free space on a target. Scans first, then removes ONLY eligible items in the safe classes (caches, docker build cache and old unused images, rotated logs, idle build output, stale partial files), re-checking every guard at the moment of deletion. Needs-a-human items (databases, backups, volumes, media, stopped containers) are never touched; on an attached volume, c0mpute data, Docker and database data, archives, deployed sites, downloads and .config trees are off limits. The result says what was freed on each filesystem, with its free space before and after. Without apply: true it is a dry run that lists exactly what would be removed.',
     inputSchema: {
       type: 'object',
       properties: {
