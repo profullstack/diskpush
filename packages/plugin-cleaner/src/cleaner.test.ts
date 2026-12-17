@@ -5,7 +5,7 @@
  * tests is looked at or touched.
  */
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, readdirSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -16,7 +16,7 @@ vi.setConfig({ testTimeout: 120_000, hookTimeout: 60_000 })
 import type { BaseContext } from '@diskpush/plugin-api'
 import { applyClean, scanTarget, sshArgs, type CleanOptions } from './api.js'
 import { serveMcp } from './mcp.js'
-import { buildReport, classifyDir, dockerTime, parseDockerSize, growthSince, parseCategories, parseRecords } from './model.js'
+import { buildReport, classifyDir, dockerTime, mountOf, parseDockerSize, growthSince, parseCategories, parseRecords } from './model.js'
 import { applyScript, scanScript, DEFAULT_SCRIPT_OPTIONS } from './script.js'
 
 const base = mkdtempSync(join(tmpdir(), 'diskpush-cleaner-test-'))
@@ -54,7 +54,7 @@ function project(dir: string, options: { builds: string[]; ignore?: string[]; ca
 }
 
 let n = 0
-type Fixture = { home: string; shims: string; calls: string; log: string; lock: string; ctx: BaseContext; options: CleanOptions }
+type Fixture = { root: string; home: string; shims: string; calls: string; log: string; lock: string; mounts: string; ctx: BaseContext; options: CleanOptions }
 
 function shim(dir: string, name: string, body: string): void {
   writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`)
@@ -117,14 +117,18 @@ exit 0`)
     surface: 'cli',
     env: { ...process.env, HOME: home, PATH: `${shims}:/usr/bin:/bin`, XDG_RUNTIME_DIR: root, npm_config_cache: '' },
   }
+  // The machine running the tests may have attached volumes of its own: never look at them.
+  const mounts = join(root, 'mounts')
+  writeFileSync(mounts, '/dev/fakeroot / ext4 rw 0 0\n')
   const options: CleanOptions = {
     sampleSeconds: 0,
     buildRoots: [src],
     partialRoots: [home],
     topRoots: [home],
     logDir: log,
+    mountsFile: mounts,
   }
-  return { home, shims, calls, log, lock: join(root, 'lock'), ctx, options }
+  return { root, home, shims, calls, log, lock: join(root, 'lock'), mounts, ctx, options }
 }
 
 let f: Fixture
@@ -365,5 +369,222 @@ describe('pieces', () => {
     const args = sshArgs({ name: 'box', host: 'box.example', port: 2222, username: 'me', keyPath: null, jumpHost: null, sshConfigAlias: null, passwordAuth: false })
     expect(args).toContain('BatchMode=yes')
     expect(args.slice(-4)).toEqual(['2222', 'me@box.example', '--', 'sh -s'])
+  })
+})
+
+/**
+ * An attached volume, faked: a directory the mounts file names as /dev/fakevol1
+ * and a `df` shim that agrees (200 GiB, half free). On it, everything the
+ * volume rules must tell apart. Also in the mounts file: a volume whose mount
+ * point is gone, one that is listed but not mounted (df shows the root device),
+ * and one too small to count.
+ */
+function volume(fx: Fixture) {
+  const vol = join(fx.root, 'mnt', 'vol')
+  const small = join(fx.root, 'mnt', 'small')
+  const unmounted = join(fx.root, 'mnt', 'unmounted')
+  const outside = join(fx.root, 'outside')
+  const p = (...parts: string[]) => join(vol, ...parts)
+
+  // Plainly regenerable: idle projects in a source folder, and a c0mpute SOURCE checkout.
+  project(p('src', 'idle'), { builds: ['node_modules'] })
+  project(p('src', 'rusty'), { builds: ['target'], cargo: true })
+  project(p('src', 'c0mpute'), { builds: ['target'], cargo: true })
+  // Idle source, but the build output itself was written to just now (a build driven from elsewhere).
+  project(p('src', 'building'), { builds: ['target'], cargo: true })
+  // A tracked file that only looks like a partial download.
+  project(p('src', 'tracked'), { builds: ['node_modules'] })
+  write(p('src', 'tracked', 'template.part'), Buffer.alloc(4096, 1))
+  git(p('src', 'tracked'), 'add', 'template.part')
+  write(p('stale.img.partial'), Buffer.alloc(8192, 1))
+
+  // Off limits whatever it looks like.
+  const offLimits = [
+    p('c0mpute', 'shards', 'ab', 'proj'),
+    p('c0mpute', 'apps', 'web'),
+    p('c0mpute-containers', 'job'),
+    p('src', 'c0mpute-data', 'proj'), // c0mpute in the name, not a git checkout
+    p('node7', 'proj'), // shards + hosting beside it: a node's data by content
+    p('docker', 'overlay2', 'abc', 'diff', 'app'),
+    p('dkr', 'overlay2', 'abc', 'diff', 'app'), // a data root by content, under another name
+    p('postgresql', '16', 'main', 'tool'),
+    p('pgroot', 'tool'), // PG_VERSION beside it
+    p('pitbot-archive', 'proj'),
+    p('backups', 'proj'),
+    p('sites', 'shop'),
+    p('torrents', 'proj'),
+    p('Downloads', 'proj'),
+    p('.config', 'app'),
+    p('src', 'nested', '.config', 'app'),
+  ]
+  for (const dir of offLimits) project(dir, { builds: ['node_modules'] })
+  mkdirSync(p('node7', 'shards'), { recursive: true })
+  mkdirSync(p('node7', 'hosting'), { recursive: true })
+  mkdirSync(p('dkr', 'image'), { recursive: true })
+  write(p('pgroot', 'PG_VERSION'), '16\n')
+  write(p('Downloads', 'movie.mkv.part'), Buffer.alloc(8192, 1))
+  write(p('torrents', 'seedbox.img.partial'), Buffer.alloc(8192, 1))
+  write(p('c0mpute', 'seeding', 'blob.partial'), Buffer.alloc(8192, 1))
+
+  // Outside the volume, reachable from it only through a symbolic link.
+  project(join(outside, 'proj'), { builds: ['node_modules'] })
+  write(join(outside, 'big.iso.partial'), Buffer.alloc(8192, 1))
+  // Listed in the mounts file, not mounted.
+  project(join(unmounted, 'src', 'proj'), { builds: ['node_modules'] })
+  project(join(small, 'src', 'proj'), { builds: ['node_modules'] })
+
+  for (const dir of [vol, outside, unmounted, small]) age(dir)
+  write(p('src', 'building', 'target', 'debug', 'new.o'), 'x')
+  symlinkSync(outside, p('src', 'link'))
+  symlinkSync(join(outside, 'big.iso.partial'), p('linked.iso.partial'))
+
+  writeFileSync(
+    fx.mounts,
+    [
+      '/dev/fakeroot / ext4 rw 0 0',
+      'tmpfs /run tmpfs rw 0 0',
+      `/dev/fakevol1 ${vol} ext4 rw 0 0`,
+      `overlay ${p('docker', 'rootfs')} overlay rw 0 0`,
+      `/dev/fakevol2 ${join(fx.root, 'mnt', 'gone')} ext4 rw 0 0`,
+      `/dev/fakevol3 ${unmounted} ext4 rw 0 0`,
+      `/dev/fakevol4 ${small} ext4 rw 0 0`,
+      `/dev/loop7 ${p('src')} squashfs ro 0 0`,
+      '',
+    ].join('\n'),
+  )
+  const realDf = existsSync('/usr/bin/df') ? '/usr/bin/df' : '/bin/df'
+  shim(fx.shims, 'df', `for a; do last=$a; done
+head='Filesystem 1024-blocks Used Available Capacity Mounted on'
+case "$last" in
+  '${vol}'|'${vol}'/*) echo "$head"; echo "/dev/fakevol1 209715200 104857600 104857600 50% ${vol}"; exit 0 ;;
+  '${small}'|'${small}'/*) echo "$head"; echo "/dev/fakevol4 5242880 1024 5241856 1% ${small}"; exit 0 ;;
+esac
+exec ${realDf} "$@"`)
+
+  const { buildRoots: _b, partialRoots: _p, ...rest } = fx.options
+  return { vol, p, outside, unmounted, small, offLimits, options: rest as CleanOptions }
+}
+
+describe('attached volumes', () => {
+  it('finds a volume the way the fleet agent does, and skips one that is not mounted, without a warning', async () => {
+    const v = volume(f)
+    const report = await scanTarget(f.ctx, 'local', v.options)
+    expect(report.attachedVolumes.map((a) => ({ mount: a.mount, device: a.device, fs: a.fs, large: a.large, sizeBytes: a.sizeBytes, availBytes: a.availBytes }))).toEqual([
+      { mount: v.vol, device: '/dev/fakevol1', fs: 'ext4', large: true, sizeBytes: 200 * 1024 ** 3, availBytes: 100 * 1024 ** 3 },
+    ])
+    expect(report.warnings).toEqual([])
+    expect(JSON.stringify(report.items)).not.toContain(v.unmounted)
+    expect(JSON.stringify(report.items)).not.toContain(v.small)
+    // --no-volumes: the usual places only.
+    const without = await scanTarget(f.ctx, 'local', { ...v.options, volumes: false })
+    expect(without.attachedVolumes).toEqual([])
+    expect(JSON.stringify(without.items)).not.toContain(v.vol)
+  })
+
+  it('lists idle build output and stale partials on a volume, each item saying which volume it is on', async () => {
+    const v = volume(f)
+    const report = await scanTarget(f.ctx, 'local', v.options)
+    const onVolume = report.items.filter((i) => i.volume === v.vol)
+    expect(onVolume.filter((i) => i.eligible).map((i) => i.id).sort()).toEqual(
+      [`build:${v.p('src', 'c0mpute', 'target')}`, `build:${v.p('src', 'idle', 'node_modules')}`, `build:${v.p('src', 'rusty', 'target')}`, `build:${v.p('src', 'tracked', 'node_modules')}`, `partial:${v.p('stale.img.partial')}`].sort(),
+    )
+    for (const i of onVolume) expect(i.safety, i.id).toBe('safe-if-idle')
+    // The usual places are still cleaned, and say where they are.
+    const home = report.items.find((i) => i.id === `build:${src('idle', 'node_modules')}`)!
+    expect(home.eligible).toBe(true)
+    expect(home.volume).not.toBe(v.vol)
+    expect(home.volume).toMatch(/^\//)
+    // Build output being written to stays, even though the project's own files are idle.
+    expect(report.kept.find((k) => k.root === v.p('src', 'building'))?.reason).toMatch(/build output itself was written/)
+    const text = (await import('./format.js')).formatReport(report, { limit: Infinity }).join('\n')
+    expect(text).toContain('Attached volumes')
+    expect(text).toContain(`[on ${v.vol}]`)
+  })
+
+  it('never lists anything under c0mpute data, docker and database data, archives, sites, downloads or .config', async () => {
+    const v = volume(f)
+    const report = await scanTarget(f.ctx, 'local', v.options)
+    const everything = JSON.stringify({ items: report.items, kept: report.kept })
+    for (const dir of v.offLimits) expect(everything, dir).not.toContain(dir)
+    for (const name of ['movie.mkv.part', 'seedbox.img.partial', 'blob.partial', 'template.part']) expect(everything, name).not.toContain(name)
+    const kept = Object.fromEntries(report.attachedVolumes[0]!.kept.map((k) => [k.path.slice(v.vol.length + 1), k.reason]))
+    expect(kept).toMatchObject({
+      c0mpute: 'c0mpute data',
+      'c0mpute-containers': 'c0mpute data',
+      node7: 'c0mpute data',
+      docker: 'a Docker or containerd data root',
+      dkr: 'a Docker or containerd data root',
+      postgresql: 'database data',
+      pgroot: 'database data',
+      'pitbot-archive': 'pitbot archives',
+      backups: 'backups or archives',
+      sites: 'deployed sites',
+      torrents: 'torrent, seed or download data',
+      Downloads: 'torrent, seed or download data',
+      '.config': 'a .config tree',
+    })
+    expect(kept.src).toBeUndefined()
+
+    const result = await applyClean(f.ctx, report, { apply: true, lockDir: f.lock, mountsFile: f.mounts })
+    expect(result.results.filter((r) => r.status === 'failed')).toEqual([])
+    for (const dir of v.offLimits) expect(existsSync(join(dir, 'node_modules', 'blob.bin')), dir).toBe(true)
+    for (const file of [v.p('Downloads', 'movie.mkv.part'), v.p('torrents', 'seedbox.img.partial'), v.p('c0mpute', 'seeding', 'blob.partial'), v.p('src', 'tracked', 'template.part')]) expect(existsSync(file), file).toBe(true)
+    expect(existsSync(v.p('src', 'building', 'target', 'blob.bin'))).toBe(true)
+    // What was plainly regenerable is gone, sources stay.
+    expect(existsSync(v.p('src', 'idle', 'node_modules'))).toBe(false)
+    expect(existsSync(v.p('src', 'c0mpute', 'target'))).toBe(false)
+    expect(existsSync(v.p('src', 'c0mpute', 'Cargo.toml'))).toBe(true)
+    expect(existsSync(v.p('stale.img.partial'))).toBe(false)
+    // Freed space is reported per filesystem, with free space before and after.
+    const onVol = result.volumes.find((x) => x.mount === v.vol)!
+    expect(onVol).toMatchObject({ attached: true, beforeAvailBytes: 100 * 1024 ** 3, afterAvailBytes: 100 * 1024 ** 3, items: 5 })
+    expect(onVol.freedBytes).toBeGreaterThan(0)
+    const root = result.volumes.find((x) => x.mount === '/')!
+    expect(root.attached).toBe(false)
+    expect(root.beforeAvailBytes).toBeGreaterThan(0)
+    expect(result.results.find((r) => r.id === `build:${v.p('src', 'idle', 'node_modules')}`)!.volume).toBe(v.vol)
+    expect(result.volumes.reduce((sum, x) => sum + x.freedBytes, 0)).toBe(result.freedBytes)
+    const text = (await import('./format.js')).formatApply(result, new Map()).join('\n')
+    expect(text).toMatch(/Per filesystem:/)
+    expect(text).toContain('(attached volume)')
+  })
+
+  it('never follows a symbolic link off a volume, at scan time or at delete time', async () => {
+    const v = volume(f)
+    const report = await scanTarget(f.ctx, 'local', v.options)
+    const everything = JSON.stringify({ items: report.items, kept: report.kept })
+    expect(everything).not.toContain(v.outside)
+    expect(everything).not.toContain(v.p('src', 'link'))
+    expect(everything).not.toContain('linked.iso.partial')
+    // Between the report and the clean, a listed project turns into a link to somewhere else.
+    const id = `build:${v.p('src', 'idle', 'node_modules')}`
+    expect(report.items.find((i) => i.id === id)?.eligible).toBe(true)
+    renameSync(v.p('src', 'idle'), join(v.outside, 'moved'))
+    symlinkSync(join(v.outside, 'moved'), v.p('src', 'idle'))
+    const result = await applyClean(f.ctx, report, { apply: true, ids: [id], lockDir: f.lock, mountsFile: f.mounts })
+    expect(result.results).toMatchObject([{ id, status: 'skipped', message: 'reached through a symbolic link' }])
+    expect(existsSync(join(v.outside, 'moved', 'node_modules', 'blob.bin'))).toBe(true)
+    expect(existsSync(join(v.outside, 'proj', 'node_modules', 'blob.bin'))).toBe(true)
+    expect(existsSync(join(v.outside, 'big.iso.partial'))).toBe(true)
+  })
+
+  it('re-checks the volume rules at delete time: a directory that became off limits is skipped', async () => {
+    const v = volume(f)
+    const report = await scanTarget(f.ctx, 'local', v.options)
+    const id = `build:${v.p('src', 'rusty', 'target')}`
+    // The folder above it starts holding a database.
+    write(v.p('src', 'PG_VERSION'), '16\n')
+    const result = await applyClean(f.ctx, report, { apply: true, ids: [id], lockDir: f.lock, mountsFile: f.mounts })
+    expect(result.results).toMatchObject([{ id, status: 'skipped', message: 'off limits on an attached volume: database data' }])
+    expect(existsSync(v.p('src', 'rusty', 'target', 'blob.bin'))).toBe(true)
+  })
+
+  it('says which filesystem a path is on', () => {
+    const volumes = [{ mount: '/mnt/vdb' }, { mount: '/mnt/vdb/inner' }]
+    expect(mountOf('/mnt/vdb/src/x/target', volumes, ['/', '/mnt/vdb'])).toBe('/mnt/vdb')
+    expect(mountOf('/mnt/vdb/inner/x', volumes, ['/'])).toBe('/mnt/vdb/inner')
+    expect(mountOf('/mnt/vdbx/y', volumes, ['/'])).toBe('/')
+    expect(mountOf('/home/u/src/x', volumes, ['/', '/home'])).toBe('/home')
+    expect(mountOf(null, volumes, ['/'])).toBeNull()
   })
 })

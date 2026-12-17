@@ -4,6 +4,11 @@ import { formatBytes, type Item, type Report } from './model.js'
 
 const SAFETY_LABEL: Record<Item['safety'], string> = { safe: 'safe', 'safe-if-idle': 'safe-if-idle', human: 'needs-a-human' }
 
+/** ` [on /mnt/data]` for an item on an attached volume; nothing for the usual filesystems. */
+function onVolume(report: Report, item: Item): string {
+  return item.volume && report.attachedVolumes.some((v) => v.mount === item.volume) ? `  [on ${item.volume}]` : ''
+}
+
 function size(item: Item): string {
   return `${item.upTo && item.bytes > 0 ? '≤' : ''}${formatBytes(item.bytes)}`.padStart(9)
 }
@@ -25,6 +30,16 @@ export function formatReport(report: Report, options: { limit?: number; why?: bo
       const grow = report.growth?.fs.find((g) => g.mount === f.mount)
       const trend = grow && grow.deltaBytes !== 0 ? `   ${grow.deltaBytes > 0 ? '+' : '-'}${formatBytes(Math.abs(grow.deltaBytes))} in ${ago(report.growth!.seconds)} (${grow.bytesPerHour >= 0 ? '+' : '-'}${formatBytes(Math.abs(grow.bytesPerHour))}/h)` : ''
       out.push(`  ${f.mount.padEnd(24)} ${String(f.usedPercent).padStart(3)}% used  ${formatBytes(f.availBytes).padStart(9)} free of ${formatBytes(f.sizeBytes)}${trend}`)
+    }
+    out.push('')
+  }
+
+  if (report.attachedVolumes.length) {
+    out.push('Attached volumes (cleaned too: the same classes and guards, plus the volume rules)')
+    for (const v of report.attachedVolumes) {
+      const freeable = report.items.filter((i) => i.volume === v.mount && report.plan.ids.includes(i.id)).reduce((sum, i) => sum + Math.max(0, i.bytes), 0)
+      out.push(`  ${v.mount.padEnd(24)} ${formatBytes(v.availBytes).padStart(9)} free of ${formatBytes(v.sizeBytes)}  ${v.device}${v.fs ? ` ${v.fs}` : ''}${v.large ? '  large' : ''}   about ${formatBytes(freeable)} can be freed`)
+      if (v.kept.length) out.push(`    off limits, never listed or removed: ${v.kept.map((k) => `${k.path.slice(v.mount.length + 1)} (${k.reason})`).join(', ')}`)
     }
     out.push('')
   }
@@ -51,7 +66,7 @@ export function formatReport(report: Report, options: { limit?: number; why?: bo
   if (plan.length) {
     out.push(`Plan: about ${formatBytes(report.plan.bytes)} can be freed safely, best value first (ranked by bytes per unit of risk)`)
     plan.slice(0, limit).forEach((i, n) => {
-      out.push(`  ${String(n + 1).padStart(3)}. ${size(i)}  ${SAFETY_LABEL[i.safety].padEnd(12)}  ${i.title}`)
+      out.push(`  ${String(n + 1).padStart(3)}. ${size(i)}  ${SAFETY_LABEL[i.safety].padEnd(12)}  ${i.title}${onVolume(report, i)}`)
       if (why) out.push(`         ${i.why}`)
     })
     if (plan.length > limit) out.push(`       … and ${plan.length - limit} more (--all lists them)`)
@@ -77,7 +92,7 @@ export function formatReport(report: Report, options: { limit?: number; why?: bo
   if (human.length) {
     out.push('Needs a human (reported, never deleted)')
     for (const i of human.slice(0, limit)) {
-      out.push(`  ${size(i)}  ${i.title}`)
+      out.push(`  ${size(i)}  ${i.title}${onVolume(report, i)}`)
       if (why) out.push(`         ${i.why}`)
       if (i.suggested) out.push(`         look: ${i.suggested}`)
     }
@@ -100,9 +115,15 @@ export function formatApply(result: ApplyResult, titles: Map<string, string>): s
     ]
   }
   if (result.locked) return ['Another clean is already running on this target; nothing was done.']
-  const lines = result.results.map((r) => `  ${r.status.padEnd(10)} ${`${r.measured ? '' : '*'}${formatBytes(r.freedBytes)}`.padStart(9)}  ${titles.get(r.id) ?? r.id}${r.status === 'ok' ? '' : `: ${r.message}`}`)
+  const attached = new Set(result.volumes.filter((v) => v.attached).map((v) => v.mount))
+  const lines = result.results.map((r) => `  ${r.status.padEnd(10)} ${`${r.measured ? '' : '*'}${formatBytes(r.freedBytes)}`.padStart(9)}  ${titles.get(r.id) ?? r.id}${r.volume && attached.has(r.volume) ? `  [on ${r.volume}]` : ''}${r.status === 'ok' ? '' : `: ${r.message}`}`)
+  const free = (bytes: number | null) => (bytes === null ? '?' : formatBytes(bytes))
+  const perVolume = result.volumes.map(
+    (v) => `  ${v.mount.padEnd(24)} freed ${formatBytes(v.freedBytes).padStart(9)} in ${v.items} item${v.items === 1 ? '' : 's'}   free space ${free(v.beforeAvailBytes)} -> ${free(v.afterAvailBytes)}${v.attached ? '   (attached volume)' : ''}`,
+  )
   return [
     `Freed about ${formatBytes(result.freedBytes)} on ${result.target}${result.results.some((r) => !r.measured) ? ' (measured as free space before and after each step; * = too small to measure, estimated)' : ' (measured as free space before and after each step)'}.`,
+    ...(perVolume.length ? ['Per filesystem:', ...perVolume, 'Per item:'] : []),
     ...lines,
     ...(result.stopped ? ['Stopped early: the free-space goal was reached.'] : []),
   ]

@@ -53,6 +53,13 @@ export type ScriptOptions = {
   phases: readonly Phase[]
   /** Apply only: the lock directory. Default: $XDG_RUNTIME_DIR or /tmp. */
   lockDir?: string
+  /**
+   * Also clean attached volumes (extra disks mounted next to the root filesystem), with the
+   * volume rules: hard exclusions, no symlinks, stricter idle checks. False: the usual places only.
+   */
+  volumes: boolean
+  /** Where mounts are read from. Tests only. */
+  mountsFile: string
 }
 
 export type Phase = 'fs' | 'top' | 'writers' | 'caches' | 'docker' | 'logs' | 'build' | 'partials'
@@ -73,6 +80,8 @@ export const DEFAULT_SCRIPT_OPTIONS: ScriptOptions = {
   imageAge: '72h',
   useSudo: false,
   phases: ALL_PHASES,
+  volumes: true,
+  mountsFile: '/proc/self/mounts',
 }
 
 /** Single-quotes a word for sh. */
@@ -111,6 +120,12 @@ export function prelude(options: ScriptOptions): string {
     `JOURNAL_CAP=${sizeWord(o.journalCap, 'journalCap', /^[0-9]+[KMGT]?$/)}`,
     `IMAGE_AGE=${sizeWord(o.imageAge, 'imageAge', /^[0-9]+[smh]$/)}`,
     `USE_SUDO=${o.useSudo ? 1 : 0}`,
+    `VOLUMES_ON=${o.volumes ? 1 : 0}`,
+    `MOUNTS_FILE=${shq(o.mountsFile)}`,
+    // Whole volumes are searched only when the usual places were asked for (no explicit roots).
+    `VOL_BUILD=${o.buildRoots.length ? 0 : 1}`,
+    `VOL_PARTIAL=${o.partialRoots.length ? 0 : 1}`,
+    `VOL_TOP=${o.topRoots.length ? 0 : 1}`,
     listFunction(
       'build_roots',
       o.buildRoots,
@@ -123,6 +138,7 @@ export function prelude(options: ScriptOptions): string {
       `printf '%s\\n' "$HOME" /home /root /var/lib /var/log /var/cache /var/tmp /tmp /opt /srv /usr/local /var/www`,
     ),
     SHARED,
+    VOLUME_LIB,
   ].join('\n')
 }
 
@@ -177,6 +193,9 @@ docker_init() {
   if tmo 15 docker info >/dev/null 2>&1; then DOCKER=docker
   elif [ "$USE_SUDO" = 1 ] && [ -n "$SUDO" ] && tmo 15 sudo -n docker info >/dev/null 2>&1; then DOCKER='sudo -n docker'
   else DOCKER_DENIED=1; fi
+  [ -n "$DOCKER" ] && DOCKER_ROOT=$(tmo 15 $DOCKER info --format '{{.DockerRootDir}}' 2>/dev/null)
+  [ -z "$DOCKER_ROOT" ] && [ -r /etc/docker/daemon.json ] && DOCKER_ROOT=$(tr -d '\n' < /etc/docker/daemon.json 2>/dev/null | sed -n 's/.*"data-root"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  return 0
 }
 
 # What wires a project to the running system: commands linked into a bin
@@ -262,12 +281,193 @@ cache_tool() { case "$1" in cargo|cargo-src) echo cargo ;; *) echo "$1" ;; esac;
 cache_busy() { have pgrep && pgrep -x "$(cache_tool "$1")" >/dev/null 2>&1; }
 `)
 
+/**
+ * Attached volumes: finding them, and the rules for anything on one.
+ *
+ * The definition is the W3BS fleet agent's (w3bs.org, w3bs-cli volumes.rs), so
+ * the fleet page and the cleaner always mean the same disks: a real filesystem
+ * on a /dev block device other than the root filesystem's device, not a system
+ * mount, at least 10 GiB; the same device mounted twice counts once, at its
+ * shortest mount point; at most 16. Keep the two in step.
+ *
+ * A volume is shared ground: other programs and other people keep data there
+ * that looks like a project from outside. So on a volume (and outside $HOME)
+ * every candidate also has to pass vol_guard, at scan time and again at the
+ * moment of deleting:
+ *
+ *   - never through a symbolic link, never on another filesystem;
+ *   - never under an off-limits directory, whatever it holds (vol_excluded):
+ *     c0mpute data, Docker and containerd data roots, database data, pitbot
+ *     archives, backups, deployed sites, torrent/seed/download and media
+ *     directories, .config trees;
+ *   - never something another user owns, or in a git checkout git cannot read;
+ *   - build output only when git ignores it, the whole project can be read, and
+ *     the build output ITSELF has not been written to for the idle period
+ *     (on a shared volume builds are often driven from somewhere else).
+ */
+export const VOLUME_MIN_KIB = 10 * 1024 * 1024
+export const VOLUME_LARGE_BYTES = 100 * 1024 ** 3
+
+const VOLUME_LIB = unescape(String.raw`
+df_dev() { df -kP -- "$1" 2>/dev/null | awk 'NR==2{print $1}'; }
+df_mount() { df -kP -- "$1" 2>/dev/null | awk 'NR==2{m=$6; for (i=7;i<=NF;i++) m=m " " $i; print m}'; }
+detect_volumes() {
+  [ "$VOLUMES_ON" = 1 ] || return 0
+  v_root=
+  [ -r "$MOUNTS_FILE" ] && v_root=$(awk '$2=="/" {d=$1} END{print d}' "$MOUNTS_FILE" 2>/dev/null)
+  v_rootdf=$(df_dev /)
+  if [ -r "$MOUNTS_FILE" ]; then awk 'NF>=3 {print $1 "\t" $2 "\t" $3}' "$MOUNTS_FILE" 2>/dev/null
+  elif [ "$(uname -s)" = Darwin ]; then df -kP 2>/dev/null | awk 'NR>1 && $1 ~ /^\/dev\// { m=$6; for (i=7;i<=NF;i++) m=m " " $i; if (index(m, "/Volumes/")==1) print $1 "\t" m "\t-" }'
+  fi | while IFS='	' read -r v_dev v_mnt v_fs; do
+    case "$v_mnt$v_dev" in *'\040'*) v_mnt=$(printf '%s' "$v_mnt" | sed 's/\\040/ /g'); v_dev=$(printf '%s' "$v_dev" | sed 's/\\040/ /g') ;; esac
+    case "$v_mnt$v_dev" in *\\*) continue ;; esac
+    okpath "$v_mnt" && okpath "$v_dev" || continue
+    case "$v_mnt" in /|/efi|/run|/sys|/proc|/dev|/boot*|/snap/*|/var/lib/docker/*|/run/*|/sys/*|/proc/*|/dev/*|/efi/*) continue ;; /*) ;; *) continue ;; esac
+    case "$v_fs" in tmpfs|devtmpfs|overlay|squashfs|efivarfs|proc|sysfs|devpts|cgroup|cgroup2|ramfs|autofs|debugfs|tracefs|securityfs|pstore|bpf|configfs|fusectl|mqueue|hugetlbfs|iso9660|nfs*|fuse.*|cifs|smbfs|9p|ceph|afs|nsfs|binfmt_misc) continue ;; esac
+    case "$v_dev" in /dev/|/dev/loop*|/dev/ram*|/dev/zram*|/dev/sr*|/dev/fd*) continue ;; /dev/*) ;; *) continue ;; esac
+    [ "$v_dev" = "$v_root" ] && continue
+    [ -d "$v_mnt" ] && [ ! -L "$v_mnt" ] || continue
+    # What is mounted there right now. A stale line, a mount hidden under another one, or the
+    # root filesystem seen through a second path, is not a volume.
+    v_line=$(df -kP -- "$v_mnt" 2>/dev/null | awk 'NR==2{print $1 "\t" $2 "\t" $4}')
+    [ -n "$v_line" ] || continue
+    v_now=\${v_line%%	*}; v_rest=\${v_line#*	}; v_total=\${v_rest%%	*}; v_avail=\${v_rest#*	}
+    [ "$v_now" = "$v_dev" ] && [ "$v_now" != "$v_rootdf" ] || continue
+    [ "$v_total" -ge ${VOLUME_MIN_KIB} ] 2>/dev/null || continue
+    printf '%s\t%s\t%s\t%s\t%s\n' "$v_dev" "$v_mnt" "$v_fs" "$v_total" "$v_avail"
+  done | awk -F '\t' '{ if (!($1 in m) || length($2) < length(m[$1]) || (length($2) == length(m[$1]) && $2 < m[$1])) { m[$1]=$2; l[$1]=$0 } } END { for (d in l) print l[d] }' | sort -t '	' -k2,2 | head -n 16
+}
+VOLS=$(detect_volumes)
+vol_mounts() { [ -n "$VOLS" ] && printf '%s\n' "$VOLS" | awk -F '\t' '{print $2}'; return 0; }
+
+# The attached volume holding $1. False for the usual places: anything not on a
+# volume, and $HOME itself when home lives on one (the usual rules cover it).
+vol_of() {
+  [ -n "$VOLS" ] || return 1
+  printf '%s\n' "$VOLS" | awk -F '\t' -v p="$1" -v h="$HOME" 'function under(a, b) { return a == b || index(a, b "/") == 1 }
+    under(p, $2) && length($2) > length(best) { best = $2 }
+    END { if (best == "" || (under(h, best) && under(p, h))) exit 1; print best }'
+}
+
+# What a directory name on a volume says it holds, or nothing.
+vol_name_kind() {
+  printf '%s\n' "$1" | awk '{ n = tolower($0) }
+    n ~ /c0mpute/ { print "c0mpute"; exit }
+    n ~ /^(\.?docker|docker[-_.]data|\.?containerd|overlay2|buildkit|containers|podman|kubelet|k3s|lxc|lxd)$/ { print "docker"; exit }
+    n ~ /(^|[-_.])(postgres(ql)?|pgdata|pg_?wal|mysql|mariadb|mongo(db)?|redis|clickhouse|elasticsearch|opensearch|influxdb|cassandra|etcd|supabase[-_]?db)([-_.]|$)/ || n ~ /\.(sqlite3?|db)$/ { print "database"; exit }
+    n ~ /^\.?pitbot/ { print "pitbot"; exit }
+    n ~ /(^|[-_.])(backups?|bak|dumps?|snapshots?|archives?)([-_.]|$)/ { print "backups"; exit }
+    n ~ /^(sites?|www|public_html|htdocs)$/ { print "sites"; exit }
+    n ~ /(^|[-_.])(torrents?|seed(s|ing|box)?|downloads?|incoming)([-_.]|$)/ { print "downloads"; exit }
+    n ~ /^(videos?|movies|music|pictures|photos|media|recordings)$/ { print "media"; exit }
+    n ~ /^\.config/ { print "config"; exit }
+    n == "lost+found" { print "system"; exit }'
+}
+vol_kind_why() {
+  case "$1" in
+    c0mpute) echo "c0mpute data" ;;
+    docker) echo "a Docker or containerd data root" ;;
+    database) echo "database data" ;;
+    pitbot) echo "pitbot archives" ;;
+    backups) echo "backups or archives" ;;
+    sites) echo "deployed sites" ;;
+    downloads) echo "torrent, seed or download data" ;;
+    media) echo "media" ;;
+    config) echo "a .config tree" ;;
+    *) echo "a system directory" ;;
+  esac
+}
+# What directory $1 is by what it holds. Sets V_WHY and is true when it is off limits.
+DOCKER_ROOT=
+vol_struct() {
+  if { [ -d "$1/overlay2" ] && [ -d "$1/image" ]; } || [ -d "$1/io.containerd.content.v1.content" ] || [ -d "$1/io.containerd.snapshotter.v1.overlayfs" ] || { [ -n "$DOCKER_ROOT" ] && [ "$1" = "$DOCKER_ROOT" ]; }; then V_WHY="a Docker or containerd data root"; return 0; fi
+  if [ -e "$1/PG_VERSION" ] || [ -e "$1/ibdata1" ] || [ -e "$1/dump.rdb" ] || [ -d "$1/appendonlydir" ] || [ -e "$1/WiredTiger" ]; then V_WHY="database data"; return 0; fi
+  if [ -d "$1/shards" ] && { [ -d "$1/hosting" ] || [ -d "$1/seeding" ] || [ -d "$1/swarm" ] || [ -d "$1/apps" ]; }; then V_WHY="c0mpute data"; return 0; fi
+  return 1
+}
+# Is $1 (on volume $2) under a directory that is off limits whatever it holds?
+# Every directory between the volume and $1 is judged by name and by content;
+# $1's own name is not. Sets V_WHY, and V_INGIT=1 when one of them is a git checkout.
+# A directory with c0mpute in its name is off limits at the volume's top level,
+# and below it unless it is a git checkout (source, not a node's data).
+vol_excluded() {
+  V_WHY=; V_INGIT=0
+  x_cur=$2; x_rel=\${1#"$2"}; x_rel=\${x_rel#/}; x_depth=0
+  vol_struct "$x_cur" && return 0
+  while :; do
+    case "$x_rel" in */*) x_c=\${x_rel%%/*}; x_rel=\${x_rel#*/} ;; *) break ;; esac
+    [ -n "$x_c" ] || continue
+    x_depth=$((x_depth + 1)); x_cur="$x_cur/$x_c"
+    x_kind=$(vol_name_kind "$x_c")
+    case "$x_kind" in
+      '') ;;
+      c0mpute) if [ "$x_depth" = 1 ] || [ ! -e "$x_cur/.git" ]; then V_WHY="c0mpute data"; return 0; fi ;;
+      *) V_WHY=$(vol_kind_why "$x_kind"); return 0 ;;
+    esac
+    vol_struct "$x_cur" && return 0
+    [ -e "$x_cur/.git" ] && V_INGIT=1
+  done
+  return 1
+}
+# May $1 (a build directory or a partial file, $3 says which) on volume $2 be
+# considered at all? False: V_WHY says why not, and V_HARD=1 when it is off
+# limits outright (never listed) rather than just kept for now.
+vol_guard() {
+  g_p=$1; g_d=\${1%/*}; V_HARD=1
+  g_r=$(cd "$g_d" 2>/dev/null && pwd -P) && [ "$g_r" = "$g_d" ] || { V_WHY="reached through a symbolic link"; return 1; }
+  [ "$(df_dev "$g_p")" = "$(df_dev "$2")" ] || { V_WHY="on another filesystem than its volume"; return 1; }
+  vol_excluded "$g_p" "$2" && { V_WHY="off limits on an attached volume: $V_WHY"; return 1; }
+  V_HARD=0
+  is_root || { [ -O "$g_p" ] && [ -O "$g_d" ]; } || { V_WHY="owned by another user"; return 1; }
+  if [ "$V_INGIT" = 1 ]; then
+    git -C "$g_d" rev-parse --git-dir >/dev/null 2>&1 || { V_WHY="in a git checkout that git cannot read from this account"; return 1; }
+    case "$3" in
+      build) git -C "$g_d" check-ignore -q -- "$g_p" 2>/dev/null || { V_WHY="not git-ignored (it may be committed)"; return 1; } ;;
+      partial) git -C "$g_d" ls-files --error-unmatch -- "$g_p" >/dev/null 2>&1 && { V_WHY="tracked by git"; return 1; } ;;
+    esac
+  fi
+  return 0
+}
+# True when every directory of project $1 (outside build output and .git) can be read.
+vol_readable() {
+  q=$( { tmo "$FIND_TIMEOUT" find "$1" -xdev \( -name .git -o $BUILD_FIND \) -prune -o -type d -print >/dev/null; echo "rc=$?"; } 2>&1 | head -n 1)
+  [ "$q" = "rc=0" ]
+}
+# True when nothing in $1 was written in the idle period and all of it can be read.
+vol_quiet() {
+  q=$( { tmo "$FIND_TIMEOUT" find "$1" -xdev \( -type f -o -type d \) -mtime -"$IDLE_DAYS" -print; echo "rc=$?"; } 2>&1 | head -n 1)
+  [ "$q" = "rc=0" ]
+}
+# find(1) over attached volume $1 for build directories ($2 = build) or partial
+# files ($2 = partial): never off the volume (-xdev), never through a symbolic
+# link (find's default), never into an off-limits directory or $HOME.
+vol_find() {
+  vf=$1; vm=$2
+  set -- -name .git
+  for vt in "$vf"/* "$vf"/.[!.]* "$vf"/..?*; do
+    [ -d "$vt" ] && [ ! -L "$vt" ] || continue
+    case "$vt" in *[][*?\\]*) continue ;; esac
+    if vol_excluded "$vt/x" "$vf"; then set -- "$@" -o -path "$vt"; fi
+  done
+  case "$HOME" in "$vf"/*) case "$HOME" in *[][*?\\]*) ;; *) set -- "$@" -o -path "$HOME" ;; esac ;; esac
+  set -- "$@" -o -iname docker -o -iname .docker -o -iname containerd -o -iname overlay2 -o -iname '.config*' -o -iname sites -o -iname www -o -iname 'pitbot*' -o -iname torrents -o -iname downloads -o -iname postgres -o -iname postgresql -o -iname pgdata -o -iname mysql -o -iname backups -o -iname lost+found
+  set -- "$@" -o '(' -type d -iname '*c0mpute*' -exec sh -c '[ ! -e "$1/.git" ]' sh '{}' ';' ')'
+  if [ "$vm" = build ]; then
+    tmo "$FIND_TIMEOUT" find "$vf" -xdev '(' "$@" ')' -prune -o -type d $BUILD_FIND -prune -print 2>/dev/null
+  else
+    tmo "$FIND_TIMEOUT" find "$vf" -xdev '(' "$@" -o -name node_modules -o -name .cache -o -name .rustup -o -name .cargo ')' -prune -o -type f '(' -name '*.partial' -o -name '*.part' -o -name '*.crdownload' ')' -print 2>/dev/null
+  fi
+}
+`)
+
 /** The read-only scan. Prints records; deletes nothing, writes nothing. */
 export function scanScript(options: ScriptOptions): string {
   const phases = new Set(options.phases)
   const parts = [prelude(options), SCAN_HEAD]
   if (phases.has('fs')) parts.push(SCAN_FS)
   if (phases.has('docker') || phases.has('build')) parts.push('docker_init; [ -n "${DOCKER_DENIED:-}" ] && emit DOCKERSTATE denied; [ -n "$DOCKER" ] && emit DOCKERSTATE ok')
+  // After docker_init: a volume directory that is Docker's data root is off limits by that fact alone.
+  parts.push(SCAN_VOLUMES)
   if (phases.has('writers')) parts.push(SCAN_WRITERS)
   if (phases.has('top')) parts.push(SCAN_TOP)
   if (phases.has('caches')) parts.push(SCAN_CACHES)
@@ -287,6 +487,20 @@ emit HOMEFS "$(df -kP -- "$HOME" 2>/dev/null | awk 'NR==2{print $6}')"
 const SCAN_FS = unescape(String.raw`
 step "filesystems"
 df -kP 2>/dev/null | awk 'NR>1 && NF>=6 {m=$6; for (i=7;i<=NF;i++) m=m" "$i; printf "FS\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, m}'
+`)
+
+/** The attached volumes, and the top-level directories on each that are off limits. */
+const SCAN_VOLUMES = unescape(String.raw`
+if [ -n "$VOLS" ]; then
+  step "attached volumes"
+  printf '%s\n' "$VOLS" | while IFS='	' read -r dev mnt fs total avail; do
+    emit VOLUME "$dev" "$mnt" "$fs" "$total" "$avail"
+    for t in "$mnt"/* "$mnt"/.[!.]* "$mnt"/..?*; do
+      [ -d "$t" ] && [ ! -L "$t" ] && okpath "$t" || continue
+      vol_excluded "$t/x" "$mnt" && emit VOLKEEP "$mnt" "$t" "$V_WHY"
+    done
+  done
+fi
 `)
 
 const SCAN_WRITERS = unescape(String.raw`
@@ -318,7 +532,7 @@ step "sizing the biggest directories"
 # rest are sized one by one (several at a time, each bounded, a lower bound
 # when even that runs out). A root that holds another root (/home holding
 # $HOME) goes folder by folder from the start, skipping that root.
-ROOTS=$(top_roots)
+ROOTS=$(top_roots; [ "$VOL_TOP" = 1 ] && vol_mounts)
 per_child() {
   done_list=$2
   kids=$(for c in "$1"/* "$1"/.[!.]* "$1"/..?*; do
@@ -354,6 +568,7 @@ step "package-manager caches"
 for id in npm pnpm yarn bun uv pip cargo cargo-src go; do
   p=$(cache_path "$id")
   [ -d "$p" ] && [ ! -L "$p" ] && okpath "$p" || continue
+  if vol=$(vol_of "$p") && vol_excluded "$p/x" "$vol"; then continue; fi
   avail=0; have "$(cache_tool "$id")" && avail=1
   busy=0; cache_busy "$id" && busy=1
   emit CACHE "$id" "$p" "$avail" "$busy"
@@ -396,27 +611,44 @@ const SCAN_BUILD = unescape(String.raw`
 step "finding build output"
 LIVE=$(live_paths)
 WIRED=$(wired_text)
-OUT=$(build_roots | while IFS= read -r r; do
-  [ -d "$r" ] || continue
-  tmo "$FIND_TIMEOUT" find "$r" -xdev -name .git -prune -o -type d $BUILD_FIND -prune -print 2>/dev/null
-  [ $? = 124 ] && emit WARN "the search of $r ran out of time; some build output may be missing"
-done | {
+OUT=$({
+  build_roots | while IFS= read -r r; do
+    [ -d "$r" ] || continue
+    tmo "$FIND_TIMEOUT" find "$r" -xdev -name .git -prune -o -type d $BUILD_FIND -prune -print 2>/dev/null
+    [ $? = 124 ] && emit WARN "the search of $r ran out of time; some build output may be missing"
+  done
+  [ "$VOL_BUILD" = 1 ] && vol_mounts | while IFS= read -r r; do
+    vol_find "$r" build
+    [ $? = 124 ] && emit WARN "the search of $r ran out of time; some build output may be missing"
+  done
+} | awk '!seen[$0]++' | {
   VERDICTS=
   while IFS= read -r a; do
     case "$a" in WARN'	'*) printf '%s\n' "$a"; continue ;; esac
     okpath "$a" || continue
+    # On an attached volume the volume rules come first: what is off limits is not even listed.
+    vol=$(vol_of "$a") || vol=
+    vkeep=
+    if [ -n "$vol" ] && ! vol_guard "$a" "$vol" build; then
+      [ "$V_HARD" = 1 ] && continue
+      vkeep=$V_WHY
+    fi
     if ! why=$(build_shape "$a"); then
       # Not a project at all (a node_modules in a random folder): not worth a line.
       case "$why" in "no package.json next to it"|"no Cargo.toml or CACHEDIR.TAG") ;; *) emit KEPT "$a" "$a" "$why" ;; esac
       continue
     fi
     root=$(project_root "\${a%/*}")
+    if [ -n "$vkeep" ]; then emit KEPT "$a" "$root" "$vkeep"; continue; fi
     if ! v=$(printf '%s' "$VERDICTS" | awk -F '\t' -v r="$root" '$1==r {print $2; f=1; exit} END{exit !f}'); then
       v=$(project_busy "$root") && v=idle
+      if [ "$v" = idle ] && [ -n "$vol" ] && ! vol_readable "$root"; then v="part of the project cannot be read from this account"; fi
       VERDICTS="$VERDICTS$root	$v
 "
     fi
-    if [ "$v" = idle ]; then emit BUILD "$a" "$root"; else emit KEPT "$a" "$root" "$v"; fi
+    if [ "$v" != idle ]; then emit KEPT "$a" "$root" "$v"
+    elif [ -n "$vol" ] && ! vol_quiet "$a"; then emit KEPT "$a" "$root" "the build output itself was written to in the last $IDLE_DAYS days, or part of it cannot be read"
+    else emit BUILD "$a" "$root"; fi
   done
 })
 printf '%s\n' "$OUT"
@@ -425,11 +657,15 @@ printf '%s\n' "$OUT" | awk -F '\t' '$1=="BUILD" {print $2}' | sizes
 
 const SCAN_PARTIALS = unescape(String.raw`
 step "stale partial files"
-OUT=$(partial_roots | while IFS= read -r r; do
-  [ -d "$r" ] || continue
-  tmo "$FIND_TIMEOUT" find "$r" -xdev \( -name .git -o -name node_modules -o -name .cache -o -name .rustup -o -name .cargo \) -prune -o -type f \( -name '*.partial' -o -name '*.part' -o -name '*.crdownload' \) -print 2>/dev/null
-done | while IFS= read -r f; do
+OUT=$({
+  partial_roots | while IFS= read -r r; do
+    [ -d "$r" ] || continue
+    tmo "$FIND_TIMEOUT" find "$r" -xdev \( -name .git -o -name node_modules -o -name .cache -o -name .rustup -o -name .cargo \) -prune -o -type f \( -name '*.partial' -o -name '*.part' -o -name '*.crdownload' \) -print 2>/dev/null
+  done
+  [ "$VOL_PARTIAL" = 1 ] && vol_mounts | while IFS= read -r r; do vol_find "$r" partial; done
+} | awk '!seen[$0]++' | while IFS= read -r f; do
   okpath "$f" && [ ! -L "$f" ] || continue
+  if vol=$(vol_of "$f") && ! vol_guard "$f" "$vol" partial; then continue; fi
   if [ -z "$(find "$f" -mmin +"$PARTIAL_MIN" 2>/dev/null)" ]; then s=recent; elif is_open "$f"; then s=open; else s=stale; fi
   emit PARTIAL "$f" "$s"
 done)
@@ -481,7 +717,7 @@ export function applyScript(options: ApplyOptions, steps: readonly ApplyStep[]):
         break
     }
   }
-  lines.push('emit END')
+  lines.push('space after', 'emit END')
   return lines.join('\n')
 }
 
@@ -516,14 +752,28 @@ go() {
   fi
   return 0
 }
+# Free space on the root filesystem, the home filesystem and every attached volume,
+# before the first step and after the last: SPACE before|after MOUNT AVAIL_KB.
+space() {
+  { echo /; df_mount "$HOME"; vol_mounts; } | awk 'NF && !seen[$0]++' | while IFS= read -r m; do
+    okpath "$m" && emit SPACE "$1" "$m" "$(avail_kb "$m")"
+  done
+}
+space before
 # result ID ok|skipped|failed BEFORE_KB AFTER_KB MESSAGE (avail on the path's filesystem)
 result() { emit RESULT "$@"; }
 do_build() {
   id=$1; a=$2
   okpath "$a" || { result "$id" skipped 0 0 "unusable path"; return 0; }
+  vol=$(vol_of "$a") || vol=
+  if [ -n "$vol" ]; then vol_guard "$a" "$vol" build || { result "$id" skipped 0 0 "$V_WHY"; return 0; }; fi
   why=$(build_shape "$a") || { result "$id" skipped 0 0 "$why"; return 0; }
   root=$(project_root "\${a%/*}")
   why=$(project_busy "$root") || { result "$id" skipped 0 0 "$why"; return 0; }
+  if [ -n "$vol" ]; then
+    vol_readable "$root" || { result "$id" skipped 0 0 "part of the project cannot be read from this account"; return 0; }
+    vol_quiet "$a" || { result "$id" skipped 0 0 "the build output itself was written to in the last $IDLE_DAYS days, or part of it cannot be read"; return 0; }
+  fi
   b=$(avail_kb "\${a%/*}")
   step "removing $a"
   if rm -rf -- "$a" 2>/dev/null; then result "$id" ok "$b" "$(avail_kb "\${a%/*}")" "removed"
@@ -532,6 +782,7 @@ do_build() {
 do_partial() {
   id=$1; f=$2
   okpath "$f" && [ -f "$f" ] && [ ! -L "$f" ] && is_partial_name "$f" || { result "$id" skipped 0 0 "not a partial file any more"; return 0; }
+  if vol=$(vol_of "$f"); then vol_guard "$f" "$vol" partial || { result "$id" skipped 0 0 "$V_WHY"; return 0; }; fi
   [ -n "$(find "$f" -mmin +"$PARTIAL_MIN" 2>/dev/null)" ] || { result "$id" skipped 0 0 "written to recently"; return 0; }
   is_open "$f" && { result "$id" skipped 0 0 "a process has it open"; return 0; }
   b=$(avail_kb "\${f%/*}")
@@ -550,6 +801,7 @@ do_log() {
 do_cache() {
   id=$1; c=$2; p=$(cache_path "$c"); t=$(cache_tool "$c")
   [ -d "$p" ] && [ ! -L "$p" ] || { result "$id" skipped 0 0 "no cache at $p"; return 0; }
+  if vol=$(vol_of "$p") && vol_excluded "$p/x" "$vol"; then result "$id" skipped 0 0 "off limits on an attached volume: $V_WHY"; return 0; fi
   cache_busy "$c" && { result "$id" skipped 0 0 "$t is running"; return 0; }
   b=$(avail_kb "$p")
   step "emptying the $c cache"

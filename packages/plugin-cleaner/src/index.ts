@@ -89,6 +89,7 @@ function scanOptions(a: ReturnType<typeof parseArgs>, cwd: string): CleanOptions
     ...(a.value('image-age') ? { imageAge: a.value('image-age')! } : {}),
     ...(a.value('journal-cap') ? { journalCap: a.value('journal-cap')! } : {}),
     ...(a.flag('sudo') ? { useSudo: true } : {}),
+    ...(a.flag('no-volumes') ? { volumes: false } : {}),
     ...(minFreeGb ? { minFreeGb } : {}),
   }
 }
@@ -113,6 +114,7 @@ export function createCleanerPlugin(): DiskpushPlugin {
       { key: 'partialRoots', label: 'Partial-file folders', description: 'Comma-separated folders searched for stale *.partial / *.part / *.crdownload files. Empty: your home folder.', type: 'string', default: '' },
       { key: 'imageAge', label: 'Docker image age', description: 'Unused docker images newer than this stay (so a deploy can roll back), e.g. 72h.', type: 'string', default: '72h' },
       { key: 'journalCap', label: 'Journal size cap', description: 'systemd journal vacuum target, e.g. 1G.', type: 'string', default: '1G' },
+      { key: 'volumes', label: 'Clean attached volumes', description: 'Also search extra disks mounted next to the root filesystem (10 GiB or more) for idle build output and stale partial files. On a volume, c0mpute data, Docker and database data, backups, deployed sites, downloads and .config trees are always left alone.', type: 'boolean', default: true },
       { key: 'useSudo', label: 'Use passwordless sudo', description: 'Let docker, journald and system-log steps use `sudo -n` when it works.', type: 'boolean', default: false },
     ],
     actions: [
@@ -147,10 +149,10 @@ export function createCleanerPlugin(): DiskpushPlugin {
       {
         name: 'report',
         summary: 'read-only: what fills the disk, what is growing, who is writing, and what can be freed safely (ranked, with reasons)',
-        usage: 'report [TARGET] [--only caches,docker,logs,build,partials] [--idle-days 3] [--sample 3] [--roots DIR,DIR] [--sudo] [--all]',
+        usage: 'report [TARGET] [--only caches,docker,logs,build,partials] [--idle-days 3] [--sample 3] [--roots DIR,DIR] [--no-volumes] [--sudo] [--all]',
         async run(args, ctx) {
           try {
-            const a = parseArgs(args, { values: SCAN_VALUES, flags: ['sudo', 'all', 'brief'] })
+            const a = parseArgs(args, { values: SCAN_VALUES, flags: ['sudo', 'all', 'brief', 'no-volumes'] })
             const target = a.positional[0] ?? LOCAL_TARGET
             const report = await scanTarget(ctx, target, scanOptions(a, ctx.cwd))
             if (ctx.json) ctx.printJson(report)
@@ -164,10 +166,10 @@ export function createCleanerPlugin(): DiskpushPlugin {
       {
         name: 'run',
         summary: 'free space: a dry run listing exactly what would go, unless --apply; only safe, eligible items',
-        usage: 'run [TARGET] [--apply] [--only caches,docker,logs,build,partials] [--ids ID,ID] [--idle-days 3] [--min-free-gb N] [--roots DIR,DIR] [--sudo]',
+        usage: 'run [TARGET] [--apply] [--only caches,docker,logs,build,partials] [--ids ID,ID] [--idle-days 3] [--min-free-gb N] [--roots DIR,DIR] [--no-volumes] [--sudo]',
         async run(args, ctx) {
           try {
-            const a = parseArgs(args, { values: [...SCAN_VALUES, 'ids'], flags: ['apply', 'sudo', 'all', 'yes'] })
+            const a = parseArgs(args, { values: [...SCAN_VALUES, 'ids'], flags: ['apply', 'sudo', 'all', 'yes', 'no-volumes'] })
             const target = a.positional[0] ?? LOCAL_TARGET
             const options = scanOptions(a, ctx.cwd)
             // A run needs the findings, not the disk report: skip sizing the top directories and watching writers.
@@ -180,6 +182,7 @@ export function createCleanerPlugin(): DiskpushPlugin {
               ...(ids?.length ? { ids } : {}),
               ...(options.minFreeGb ? { minFreeGb: options.minFreeGb } : {}),
               ...(options.useSudo ? { useSudo: true } : {}),
+              ...(options.volumes === false ? { volumes: false } : {}),
             })
             const titles = new Map(report.items.map((i) => [i.id, i.title]))
             if (ctx.json) ctx.printJson(result)
