@@ -392,6 +392,8 @@ function volume(fx: Fixture) {
   project(p('src', 'c0mpute'), { builds: ['target'], cargo: true })
   // Idle source, but the build output itself was written to just now (a build driven from elsewhere).
   project(p('src', 'building'), { builds: ['target'], cargo: true })
+  // Idle files, but someone staged or committed here today (the index changed).
+  project(p('src', 'committing'), { builds: ['node_modules'] })
   // A tracked file that only looks like a partial download.
   project(p('src', 'tracked'), { builds: ['node_modules'] })
   write(p('src', 'tracked', 'template.part'), Buffer.alloc(4096, 1))
@@ -435,6 +437,7 @@ function volume(fx: Fixture) {
 
   for (const dir of [vol, outside, unmounted, small]) age(dir)
   write(p('src', 'building', 'target', 'debug', 'new.o'), 'x')
+  utimesSync(p('src', 'committing', '.git', 'index'), new Date(), new Date())
   symlinkSync(outside, p('src', 'link'))
   symlinkSync(join(outside, 'big.iso.partial'), p('linked.iso.partial'))
 
@@ -496,6 +499,8 @@ describe('attached volumes', () => {
     expect(home.volume).toMatch(/^\//)
     // Build output being written to stays, even though the project's own files are idle.
     expect(report.kept.find((k) => k.root === v.p('src', 'building'))?.reason).toMatch(/build output itself was written/)
+    // So does the build output of a checkout whose git index changed, though no file did.
+    expect(report.kept.find((k) => k.root === v.p('src', 'committing'))?.reason).toMatch(/git checkout was used/)
     const text = (await import('./format.js')).formatReport(report, { limit: Infinity }).join('\n')
     expect(text).toContain('Attached volumes')
     expect(text).toContain(`[on ${v.vol}]`)
@@ -530,6 +535,7 @@ describe('attached volumes', () => {
     for (const dir of v.offLimits) expect(existsSync(join(dir, 'node_modules', 'blob.bin')), dir).toBe(true)
     for (const file of [v.p('Downloads', 'movie.mkv.part'), v.p('torrents', 'seedbox.img.partial'), v.p('c0mpute', 'seeding', 'blob.partial'), v.p('src', 'tracked', 'template.part')]) expect(existsSync(file), file).toBe(true)
     expect(existsSync(v.p('src', 'building', 'target', 'blob.bin'))).toBe(true)
+    expect(existsSync(v.p('src', 'committing', 'node_modules', 'blob.bin'))).toBe(true)
     // What was plainly regenerable is gone, sources stay.
     expect(existsSync(v.p('src', 'idle', 'node_modules'))).toBe(false)
     expect(existsSync(v.p('src', 'c0mpute', 'target'))).toBe(false)

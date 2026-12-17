@@ -126,8 +126,9 @@ at scan time and again at the moment of deleting:
 - nothing another user owns (unless you are root), and nothing in a git checkout
   git cannot read from this account;
 - build output only when git ignores it, every directory of the project can be
-  read, and the build output **itself** has not been written to for the idle
-  period. On a shared volume builds are often driven from somewhere else (a
+  read, the checkout was not used in the idle period (its git index or HEAD did
+  not change: no stage, commit or checkout; a fetch does not count), and the
+  build output **itself** has not been written to for the idle period. On a shared volume builds are often driven from somewhere else (a
   `CARGO_TARGET_DIR`, another session), so an idle source tree is not enough;
 - a partial file tracked by git is never a partial download.
 

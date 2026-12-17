@@ -301,9 +301,11 @@ cache_busy() { have pgrep && pgrep -x "$(cache_tool "$1")" >/dev/null 2>&1; }
  *     archives, backups, deployed sites, torrent/seed/download and media
  *     directories, .config trees;
  *   - never something another user owns, or in a git checkout git cannot read;
- *   - build output only when git ignores it, the whole project can be read, and
- *     the build output ITSELF has not been written to for the idle period
- *     (on a shared volume builds are often driven from somewhere else).
+ *   - build output only when git ignores it, the whole project can be read, the
+ *     checkout itself was not used in the idle period (its git index or HEAD did
+ *     not change: a commit, a checkout, a stage), and the build output ITSELF
+ *     has not been written to for the idle period (on a shared volume builds
+ *     are often driven from somewhere else).
  */
 export const VOLUME_MIN_KIB = 10 * 1024 * 1024
 export const VOLUME_LARGE_BYTES = 100 * 1024 ** 3
@@ -432,6 +434,15 @@ vol_guard() {
 vol_readable() {
   q=$( { tmo "$FIND_TIMEOUT" find "$1" -xdev \( -name .git -o $BUILD_FIND \) -prune -o -type d -print >/dev/null; echo "rc=$?"; } 2>&1 | head -n 1)
   [ "$q" = "rc=0" ]
+}
+# True unless the git checkout at $1 was used in the idle period: its own index or
+# HEAD changed (a stage, a commit, a checkout; for a linked worktree, that
+# worktree's). A fetch into the shared repository does not count.
+vol_git_quiet() {
+  gq=$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  [ -d "$gq" ] || return 0
+  q=$(find "$gq/index" "$gq/HEAD" -prune -mtime -"$IDLE_DAYS" -print 2>/dev/null | head -n 1)
+  [ -z "$q" ]
 }
 # True when nothing in $1 was written in the idle period and all of it can be read.
 vol_quiet() {
@@ -643,6 +654,7 @@ OUT=$({
     if ! v=$(printf '%s' "$VERDICTS" | awk -F '\t' -v r="$root" '$1==r {print $2; f=1; exit} END{exit !f}'); then
       v=$(project_busy "$root") && v=idle
       if [ "$v" = idle ] && [ -n "$vol" ] && ! vol_readable "$root"; then v="part of the project cannot be read from this account"; fi
+      if [ "$v" = idle ] && [ -n "$vol" ] && ! vol_git_quiet "$root"; then v="the git checkout was used in the last $IDLE_DAYS days (its index or HEAD changed)"; fi
       VERDICTS="$VERDICTS$root	$v
 "
     fi
@@ -772,6 +784,7 @@ do_build() {
   why=$(project_busy "$root") || { result "$id" skipped 0 0 "$why"; return 0; }
   if [ -n "$vol" ]; then
     vol_readable "$root" || { result "$id" skipped 0 0 "part of the project cannot be read from this account"; return 0; }
+    vol_git_quiet "$root" || { result "$id" skipped 0 0 "the git checkout was used in the last $IDLE_DAYS days (its index or HEAD changed)"; return 0; }
     vol_quiet "$a" || { result "$id" skipped 0 0 "the build output itself was written to in the last $IDLE_DAYS days, or part of it cannot be read"; return 0; }
   fi
   b=$(avail_kb "\${a%/*}")
